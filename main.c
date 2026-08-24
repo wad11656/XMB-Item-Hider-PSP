@@ -65,6 +65,15 @@ static volatile void *game_a0;
 static volatile int game_topitem;
 static volatile int game_ctx_captured;
 
+/* xlog is implemented with the rest of the boot trace further down, but
+   xmbih_create_thread below already needs it, so declare it (or stub it out)
+   here -- ahead of its first use. */
+#ifdef XMBIH_LOG
+static void xlog(const char *fmt, ...);
+#else
+#define xlog(...)          do { } while (0)
+#endif
+
 /* Thread creation compatible with Adrenaline. On Adrenaline the plugin is loaded
    high in USER space (~0x09ff0000) but these spawns run from a kernel-ish
    context, where attr 0 makes a KERNEL thread and sceKernelCreateThread rejects
@@ -81,9 +90,20 @@ static SceUID xmbih_create_thread(const char *name,
 	   which it accepts. This works at module_start too (before g_adrenaline is
 	   known), so the power/media callback threads come up on Adrenaline as well. */
 	SceUID t = sceKernelCreateThread(name, entry, prio, stack, 0, NULL);
-	if (t < 0)
+	if (t < 0) {
+#ifdef XMBIH_LOG
+		SceUID first = t;   /* only read by the xlog below */
+#endif
 		t = sceKernelCreateThread(name, entry, prio, stack,
 			0x80000000 /* PSP_THREAD_ATTR_USER */, NULL);
+		/* This line is the whole point of the retry: it says whether the USER
+		   attr is load-bearing on this CFW, or whether attr 0 was fine all
+		   along and a creation failure was never the problem. */
+		xlog("thread %s: attr0 FAILED (%x), USER retry -> %x",
+			name, (u32)first, (u32)t);
+	} else {
+		xlog("thread %s: attr0 ok -> %x", name, (u32)t);
+	}
 	return t;
 }
 /* True while the boot MS park/settle owns Memory-Stick parking; maybe_jump
@@ -94,6 +114,26 @@ static volatile int boot_settling = 0;
    the boot forces MS and ignores early input (which is forgotten on landing);
    after it, a fresh user press releases the boot holds. */
 static volatile int boot_ms_established = 0;
+/* Latched when a user d-pad press has actually MOVED the XMB cursor before the
+   boot park reached Game>Memory Stick. Once the user has taken control of
+   navigation the whole START_AT_MEMORY_STICK boot snap is abandoned -- no park,
+   no hold, no column re-assert, no disc-focus redirect -- rather than forcing
+   MS first and releasing afterward. Boot-scoped: cleared on wake, since a
+   resume is a fresh "entering the XMB" that parks as usual. */
+static volatile int start_at_boot_cancelled = 0;
+/* Set to now + ~250ms whenever WE move the cursor (a park or a navigate we
+   issue). The takeover watch below ignores cursor movement inside that window,
+   so our own park isn't mistaken for the user's navigation when a direction
+   happens to be held as it lands. */
+static volatile u32 prog_cursor_move_until = 0;
+/* Nonzero while one of our own scrolls is mid-flight: the animated step loops
+   can run longer than the trailing window above, and every intermediate row
+   they pass through would otherwise look like the user navigating. */
+static volatile int prog_cursor_move_busy = 0;
+static void note_programmatic_cursor_move(void)
+{
+	prog_cursor_move_until = sceKernelGetSystemTimeLow() + 250000;
+}
 #include <kubridge.h>
 #include <string.h>
 #include <stdarg.h>
@@ -102,6 +142,140 @@ static volatile int boot_ms_established = 0;
 
 
 PSP_MODULE_INFO("XMBIH", 0x0007, 1, 3);
+
+/* ---- Boot trace (DIAG builds only: `make diag`) --------------------------
+   Every line is opened/appended/closed on its own so a hard crash keeps
+   everything written so far -- the last line in the file IS the last thing
+   that ran. Deliberately NOT using sprintf/vsnprintf: those pull newlib into
+   the link, whose Kernel_Library/ThreadManForUser imports the PSP loader
+   rejects for a user-mode plugin (see the Makefile), which would make the
+   diagnostic build itself unloadable. Hand-rolled %s/%d/%x only. */
+#ifdef XMBIH_LOG
+/* Stamped into the first line of every log so two DIAG builds can never be
+   confused for one another when comparing boots across CFWs. Bump it whenever
+   you hand a new .prx to a tester. */
+#ifndef XMBIH_BUILD_TAG
+#define XMBIH_BUILD_TAG "adrenaline7-trace-1"
+#endif
+static char xlog_path[64];
+
+static int xlog_num(char *out, u32 v, int base, int sgn)
+{
+	char tmp[16];
+	int n = 0, i = 0;
+
+	if (sgn && (int)v < 0) {
+		*out++ = '-';
+		i = 1;
+		v = (u32)(-(int)v);
+	}
+	do {
+		u32 d = v % (u32)base;
+		tmp[n++] = (char)(d < 10 ? '0' + d : 'a' + (d - 10));
+		v /= (u32)base;
+	} while (v && n < (int)sizeof(tmp));
+	while (n)
+		out[i++] = tmp[--n];
+	return i;
+}
+
+static void xlog(const char *fmt, ...)
+{
+	char buf[256];
+	va_list ap;
+	int n = 0;
+	SceUID fd;
+
+	if (!xlog_path[0])
+		return;
+	va_start(ap, fmt);
+	while (*fmt && n < (int)sizeof(buf) - 12) {
+		if (*fmt != '%') {
+			buf[n++] = *fmt++;
+			continue;
+		}
+		fmt++;
+		if (*fmt == 's') {
+			const char *s = va_arg(ap, const char *);
+			if (!s)
+				s = "(null)";
+			while (*s && n < (int)sizeof(buf) - 12)
+				buf[n++] = *s++;
+		} else if (*fmt == 'd') {
+			n += xlog_num(buf + n, (u32)va_arg(ap, int), 10, 1);
+		} else if (*fmt == 'x') {
+			n += xlog_num(buf + n, va_arg(ap, u32), 16, 0);
+		} else if (*fmt) {
+			buf[n++] = *fmt;
+		}
+		if (*fmt)
+			fmt++;
+	}
+	va_end(ap);
+	buf[n++] = '\n';
+
+	fd = sceIoOpen(xlog_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0777);
+	if (fd < 0)
+		return;
+	sceIoWrite(fd, buf, n);
+	sceIoClose(fd);
+}
+
+/* ---- Patch-site audit (DIAG builds only) --------------------------------
+   Instruments all ~80 vshmain patch sites without editing a single call site,
+   by taking over the MAKE_CALL macro for this build.
+
+   Nearly every MAKE_CALL here overwrites an EXISTING JAL in vshmain -- that is
+   what a callsite patch is. So a target word that is not a JAL/J means patch[]
+   (or a hard-coded 0xNNNNN) does not describe the vshmain actually mapped in
+   front of us.
+
+   The exception is an INSTRUCTION-REPLACEMENT patch, which deliberately writes
+   a JAL over something else (topcat_count_patch replaces `lw v1,0xA6C(s2)` and
+   fills the delay slot with `move a0,s2`). Those sites set
+   xlog_patch_expect_nonjal so they are reported as expected rather than raising
+   a false alarm -- the 6.61 boot log flagged exactly that one before this
+   distinction existed. That is the exact failure mode of a CFW whose sceKernelDevkitVersion()
+   does not match the firmware it runs: every offset lands mid-instruction in
+   unrelated code, and these writes plant jumps there, so the XMB faults during
+   the boot item walk before it ever renders.
+
+   Logging only the ANOMALOUS sites keeps this quiet (and fast -- each xlog line
+   is its own open/write/close) when the offset map is right, while __LINE__
+   maps any bad site straight back to main.c. Behaviour is deliberately NOT
+   changed: this build reports, it does not skip, so the DIAG log describes the
+   same boot the release build performs. */
+static int xlog_patch_anomalies;
+static int xlog_patch_total;
+/* Set around a MAKE_CALL that replaces a plain instruction rather than a call. */
+static int xlog_patch_expect_nonjal;
+
+static void xlog_patch_site(int line, u32 addr)
+{
+	u32 w = _lw(addr);
+
+	xlog_patch_total++;
+	if ((w >> 26) == 0x03 || (w >> 26) == 0x02)
+		return;                      /* JAL / J: what we expect to replace */
+	if (xlog_patch_expect_nonjal) {
+		xlog("patch main.c:%d addr=%x word=%x (instruction replace, expected)",
+			line, addr, w);
+		return;
+	}
+	xlog_patch_anomalies++;
+	xlog("BAD PATCH SITE main.c:%d addr=%x word=%x (expected JAL)",
+		line, addr, w);
+}
+
+/* JAL() itself is not in scope this early (it arrives with a later include),
+   so encode the instruction here rather than reordering the includes. */
+#undef MAKE_CALL
+#define MAKE_CALL(a, f) do { \
+	u32 _xa = (u32)(a); \
+	xlog_patch_site(__LINE__, _xa); \
+	_sw(0x0C000000 | (((u32)(f) >> 2) & 0x03FFFFFF), _xa); \
+} while (0)
+#endif
 
 static struct {
 	volatile unsigned char guard[0x200];
@@ -334,6 +508,8 @@ static u32 list_focus_addr;
    leave the recycled cells above the viewport (ARK's injected Game items)
    stale. */
 static u32 paf_list_setrow_addr = 0;
+/* scePaf_Module's text_addr, captured in OnModuleStart (see PatchVshMain). */
+static volatile u32 paf_text_addr = 0;
 static void maybe_jump_game_cursor_to_ms(SceVshItem *item, int topitem, int row);
 static int hide_top_category(int index);
 static int UmdGameSelectShiftPatched(void *ctx, int topitem);
@@ -356,9 +532,41 @@ static volatile int boot_hide_for_ms = 0;
 static SceVshItem captured_ark[5];
 static volatile int captured_ark_count = 0;
 
+/* Lazily notice a CEF that hijacked the AddVshItem prologue AFTER us.
+   Epinephrine's EPI-XmbControl does exactly that, and we used to spot it by
+   module name -- but kuKernelFindModuleByName does not exist on Adrenaline <=7,
+   and importing it made the PRX unloadable there. Nothing is lost: by the time
+   the first item is added, EPI's hook is installed and simply readable. We
+   wrote `j AddVshItemFilter` into that slot ourselves, so a J pointing anywhere
+   ELSE means another patcher took ownership after us.
+
+   A hook that was already present BEFORE our PatchVshMain is not evidence of
+   Adrenaline. Categories Lite is required to run first and prologue-hooks this
+   same function; we preserve that hook in add_vsh_trampoline and then install
+   our own entry hook over it. Misclassifying that normal chain as Adrenaline
+   disables START_AT's boot-hide on ARK, which is why START_AT_MEMORY_STICK only
+   failed there while Categories Lite was enabled. */
+int AddVshItemFilter(void *a0, int topitem, SceVshItem *item);
+
+static void refresh_adrenaline_detection(void)
+{
+	u32 w0, target;
+
+	if (g_adrenaline || !vsh_text_addr)
+		return;
+	w0 = _lw(vsh_text_addr + patch[0]);
+	if ((w0 >> 26) != 0x02)          /* not a J: nobody else owns the prologue */
+		return;
+	target = (w0 & 0x03FFFFFF) << 2;
+	if (target != (((u32)AddVshItemFilter) & 0x0FFFFFFF))
+		g_adrenaline = 1;
+}
+
 int AddVshItemFilter(void *a0, int topitem, SceVshItem *item)
 {
 	int adjusted_topitem = topitem;
+
+	refresh_adrenaline_detection();
 	/* Was this item forwarded by a callsite wrapper (already shifted+hidden)?
 	   Read and clear before anything else so it never leaks to the next add. */
 	int from_wrapper = g_from_wrapper;
@@ -399,6 +607,20 @@ int AddVshItemFilter(void *a0, int topitem, SceVshItem *item)
 		}
 		adjusted_topitem = adjust_topitem_for_hidden_categories(topitem);
 	}
+
+#ifdef XMBIH_LOG
+	/* First items only: the topitem each one is FORWARDED with is the column
+	   index the XMB (and therefore Categories Lite's get_item_location) will
+	   see. Compare the Game items' adj= value against CL's xmbih_game_topitem. */
+	{
+		static int nlog;
+		if (nlog < 48 && item) {
+			nlog++;
+			xlog("add[%d]: t=%d adj=%d adr=%d fw=%d %s", nlog, topitem,
+				adjusted_topitem, g_adrenaline, from_wrapper, item->text);
+		}
+	}
+#endif
 
 	/* Race mitigation: yield per add so our re-add/scroll below never runs
 	   ahead of vshmain's list rebuild during Settings/USB transitions. */
@@ -492,6 +714,9 @@ static int start_at_ms_flag = 0;
    pre-Game categories -- the same shift categories_lite applies. */
 static int start_ms_game_index = 5;
 static volatile int ms_thread_started = 0;
+/* Bounded retry count for the lazy skip()-context spawn of start_at_ms_thread
+   (see its call site): creation is only latched as done once it SUCCEEDS. */
+static volatile int ms_thread_attempts = 0;
 /* Scene context, captured in the count hook so the worker thread can reach
    the scene object (`*(ctx+0xA6C)`) and poll its "XMB ready" field. */
 static volatile u32 scene_ctx = 0;
@@ -887,6 +1112,11 @@ static int power_callback(int unknown, int powerInfo, void *arg)
 	    !(scene_ctx && !(*(u32 *)((char *)scene_ctx + 0x14C) & 1))) {
 		SceUID tid = xmbih_create_thread("xmbih_wakepark",
 			wake_park_thread, 0x18, 0x1000);
+		/* A resume is a fresh entry into the XMB: clear the boot-scoped
+		   takeover latch so the wake park (and post-wake MS reinserts) behave
+		   normally even if the user drove the cursor during boot. The wake
+		   park has its own d-pad stand-down. */
+		start_at_boot_cancelled = 0;
 		/* Same disc-present gate as the boot window: only a disc that is
 		   in the drive AT WAKE has its re-registrations redirected; a
 		   disc inserted after a disc-less wake jumps natively. */
@@ -1247,6 +1477,10 @@ static void scroll_game_col_to_row(int dispcol, int row)
 	sceKernelDelayThread(15000);   /* race mitigation (see top of function) */
 	if (cur == row)
 		return;          /* already parked; keep re-checks free */
+	/* Mark the move as OURS so the boot takeover watch doesn't read it as the
+	   user navigating (held across the animation, re-marked after it). */
+	prog_cursor_move_busy++;
+	note_programmatic_cursor_move();
 	{
 		/* Multi-row moves SNAP via paf's set-row-with-relayout (see
 		   paf_list_setrow_addr): unlike the bare 0x3F378 snap that left
@@ -1271,6 +1505,10 @@ static void scroll_game_col_to_row(int dispcol, int row)
 			((int (*)(void *, int))list_scroll_back_addr)((void *)list, 0);
 		}
 	}
+
+	if (prog_cursor_move_busy > 0)
+		prog_cursor_move_busy--;
+	note_programmatic_cursor_move();
 
 	if (*(int *)(obj + 0x338) == dispcol &&
 	    ListFocusCheckFunc && ListFocusCheckFunc()) {
@@ -1409,6 +1647,15 @@ static void maybe_jump_game_cursor_to_ms(SceVshItem *item, int topitem, int row)
 	   don't yank the cursor (or fight the user's navigation) back to MS.
 	   maybe_jump resumes afterward for post-boot physical MS reinserts. */
 	if (boot_settling) {
+		return;
+	}
+
+	/* The user took control of navigation during boot, so the boot snap was
+	   cancelled -- the media re-adds that trail the boot must not sneak the
+	   cursor back onto Memory Stick either. Cleared on wake, which re-enables
+	   parking for that fresh entry into the XMB (and for physical reinserts
+	   after it). */
+	if (start_at_boot_cancelled) {
 		return;
 	}
 
@@ -1778,7 +2025,10 @@ static void NavigateTopMenuAdjusted(void *ctx, int topitem, int row)
 	   XMB is the interactive foreground. If a dialog is up (bad-EBOOT
 	   crash-back re-registers media, re-running this synchronous path),
 	   skip our additions and just mirror the native adjusted navigate. */
-	if (live && start_at_ms_flag && adj != game_disp &&
+	/* start_at_boot_cancelled: the user already took control of navigation
+	   during boot, so the disc's re-focus is left to behave natively rather
+	   than being redirected back to Game>Memory Stick. */
+	if (live && start_at_ms_flag && adj != game_disp && !start_at_boot_cancelled &&
 	    (int)(ms_park_redirect_until - sceKernelGetSystemTimeLow()) > 0) {
 		/* This window redirects the disc's async re-focus back to Game>MS.
 		   The disc's own re-registration navigate carries no button press; a
@@ -1794,8 +2044,10 @@ static void NavigateTopMenuAdjusted(void *ctx, int topitem, int row)
 			PSP_CTRL_UP | PSP_CTRL_DOWN)))
 			user_left_game_during_redirect = 1;
 		if (!user_left_game_during_redirect) {
+			note_programmatic_cursor_move();
 			NavigateTopMenuFunc(ctx, game_disp,
 				ms_boot_row >= 0 ? ms_boot_row : 0);
+			note_programmatic_cursor_move();
 			return;
 		}
 	}
@@ -1821,7 +2073,74 @@ static void NavigateTopMenuAdjusted(void *ctx, int topitem, int row)
 		row = ms_boot_row;
 	}
 
+	/* Native/boot-slide navigates route through here too: mark them so the
+	   boot takeover watch doesn't credit their cursor movement to a d-pad
+	   direction the user happens to be holding as they fire. */
+	note_programmatic_cursor_move();
 	NavigateTopMenuFunc(ctx, adj, row);
+	note_programmatic_cursor_move();
+}
+
+/* Cursor snapshot for the boot takeover watch below (column + row within it). */
+static int boot_watch_col = -1;
+static int boot_watch_row = -1;
+static u32 boot_watch_press = 0;
+
+/* Poll the pad and the cursor once, and latch start_at_boot_cancelled the
+   moment the user's own navigation has visibly taken effect.
+
+   A press ALONE is not takeover: presses land while the XMB is still coming up
+   and get swallowed, and treating those as control handed over would defeat
+   START_AT_MEMORY_STICK on any boot where the user is impatient with the d-pad.
+   The test is the one the user specified -- a press that actually MOVES the
+   cursor (to another column, or another row within it) before we've landed on
+   Memory Stick. Movement we caused ourselves (prog_cursor_move_until) doesn't
+   count, and neither does movement with no press behind it (the boot slide,
+   the disc focus, rows shifting as media items register).
+
+   Must be called from boot_focus_thread only: it is the single controller
+   poller during boot (a second concurrent poller freezes input). */
+static void boot_watch_user_takeover(void)
+{
+	SceCtrlData pad;
+	u32 obj, now = sceKernelGetSystemTimeLow();
+	int col, row;
+
+	if (sceCtrlPeekBufferPositive(&pad, 1) > 0 &&
+	    (pad.Buttons & (PSP_CTRL_UP | PSP_CTRL_DOWN |
+		PSP_CTRL_LEFT | PSP_CTRL_RIGHT))) {
+		boot_user_nav = 1;
+		boot_watch_press = now;
+	}
+
+	if (start_at_boot_cancelled || !scene_ctx || !TopcatPositionFunc)
+		return;
+	obj = *(u32 *)(scene_ctx + 0xA6C);
+	if (!obj)
+		return;
+	col = *(int *)(obj + 0x338);
+	row = TopcatPositionFunc((void *)obj, col);
+
+	if (boot_watch_col < 0) {          /* first sample: baseline only */
+		boot_watch_col = col;
+		boot_watch_row = row;
+		return;
+	}
+	if (col == boot_watch_col && row == boot_watch_row)
+		return;
+	boot_watch_col = col;
+	boot_watch_row = row;
+
+	/* Attribute the move. The press window (~500ms) is generous enough to
+	   cover a quick tap whose button release beats our next 60ms sample. */
+	if (prog_cursor_move_busy || (int)(prog_cursor_move_until - now) > 0)
+		return;                    /* our own park/navigate */
+	if (!boot_watch_press || (int)(now - boot_watch_press) >= 500000)
+		return;                    /* no press behind it */
+	if (boot_ms_established)
+		return;                    /* already snapped; normal release rules */
+
+	start_at_boot_cancelled = 1;
 }
 
 /* See the declaration comment. Waits out the boot slide / disc-focus race,
@@ -1843,7 +2162,64 @@ static int boot_focus_thread(SceSize args, void *argp)
 		}
 		sceKernelDelayThread(25000);
 	}
-	sceKernelDelayThread(1200000);     /* let the boot begin to settle */
+	/* PREEMPTIVE PLACEMENT -- put the cursor on target NOW, before the settle.
+
+	   vshmain's boot slide clamps focus to the rightmost visible column, which
+	   is Network whenever a category left of Game is hidden. Correcting that
+	   only after the 1.2s settle below is a race against first paint: a real PSP
+	   boots slowly enough that the correction lands before the XMB renders,
+	   while Adrenaline on Vita hardware renders well inside 1.2s -- so the user
+	   watches it start on Network and shift to Game>Memory Stick. Placing the
+	   cursor here makes that invisible on both, and is why the symptom looked
+	   intermittent: it was a race, not a logic error.
+
+	   This does NOT replace the settle/poll loop below. The boot slide fires
+	   LATE and will bounce focus away after this; that loop still catches the
+	   bounce and re-asserts exactly as it did before. This is an additional
+	   early placement, not a change to the bounce handling -- and `navigated`
+	   stays 0, so the loop still performs its own initial placement as well.
+
+	   The row is already correct without us when START_AT is on (the boot-hide
+	   makes Memory Stick row 0); this is purely about the column. */
+	if (scene_ctx &&
+	    !(!start_at_ms_flag && sceUmdCheckMedium() > 0 &&
+	      current_umd_is_video() > 0)) {
+		int pre_disp = adjust_topitem_for_hidden_categories(5);
+		int pre_row;
+
+		if (start_at_ms_flag) {
+			pre_row = FindMediaRowFunc ?
+				FindMediaRowFunc((void *)scene_ctx, pre_disp,
+					MS_MEDIA_GROUP) : -1;
+			if (pre_row < 0)
+				pre_row = ms_boot_row;
+		} else {
+			pre_row = (obj && TopcatPositionFunc) ?
+				TopcatPositionFunc((void *)obj, pre_disp) : -1;
+			if (pre_row < 0)
+				pre_row = 0;
+		}
+		xlog("boot_focus: preemptive nav col=%d row=%d (cur_col=%d)",
+			pre_disp, pre_row, obj ? *(int *)(obj + 0x338) : -1);
+		if (pre_row >= 0 && NavigateTopMenuFunc) {
+			note_programmatic_cursor_move();
+			NavigateTopMenuFunc((void *)scene_ctx, pre_disp, pre_row);
+			note_programmatic_cursor_move();
+		}
+	}
+
+	/* Let the boot begin to settle, watching the pad/cursor through the wait
+	   instead of sleeping blind -- the user can already take control here, well
+	   before the main poll loop starts, and that takeover has to cancel what we
+	   were going to do. Runs with START_AT off too: this thread also owns the
+	   plain snap-to-Game whenever a category left of Game is hidden, and that
+	   snap must be just as interruptible as the Memory-Stick park. */
+	for (i = 0; i < 20; i++) {          /* 20 * 60ms = 1.2s */
+		boot_watch_user_takeover();
+		sceKernelDelayThread(60000);
+	}
+	if (start_at_boot_cancelled)
+		return 0;
 
 	/* Exception (user spec): a movie UMD with START_AT_MEMORY_STICK off
 	   keeps the native behavior -- boot lands on Video>UMD. Everything
@@ -1878,8 +2254,13 @@ static int boot_focus_thread(SceSize args, void *argp)
 		   distinct from the initial placement, and from a user pressing away
 		   toward some other column. The slide bounces once; the user's own
 		   presses come after and are left alone. */
-		int cap = start_at_ms_flag ? 133 : 12;
-		int poll = start_at_ms_flag ? 60000 : 250000;
+		/* Both modes poll at 60ms now. Non-START_AT used to tick at 250ms,
+		   which was fine when nothing read the pad -- but the takeover watch
+		   runs here too, and a quick d-pad tap could fall entirely between two
+		   quarter-second samples and never cancel the snap. Iteration counts
+		   are scaled to keep the same wall-clock windows (~8s / ~3s). */
+		int cap = start_at_ms_flag ? 133 : 50;
+		int poll = 60000;
 		int on_game = 0;                   /* Game has settled at least once */
 		int bounces = 0;                   /* slide bounces corrected */
 		/* This is the SINGLE controller poller during boot (a second concurrent
@@ -1907,14 +2288,19 @@ static int boot_focus_thread(SceSize args, void *argp)
 			   slide wins and lands on Network. The slide is settled when we've
 			   caught it (bounces), or Game is itself the slide target (nothing
 			   to catch), or a timeout. */
+			/* Sets boot_user_nav on any press, and cancels this boot's cursor
+			   work entirely if a press has actually moved the cursor before we
+			   got where we were going -- the user has taken over, so stop here
+			   and leave their navigation alone. Runs regardless of START_AT:
+			   with the flag off this thread still snaps the column to Game
+			   (boot slide lands on Network/PSN when they're visible), and that
+			   snap must respect a d-pad press too. The START_AT park/hold in
+			   start_at_ms_thread stands down on the same flag. */
+			boot_watch_user_takeover();
+			if (start_at_boot_cancelled)
+				break;
+
 			if (start_at_ms_flag) {
-				SceCtrlData pad;
-				u32 btn = 0;
-				if (sceCtrlPeekBufferPositive(&pad, 1) > 0)
-					btn = pad.Buttons;
-				if (btn & (PSP_CTRL_UP | PSP_CTRL_DOWN |
-					PSP_CTRL_LEFT | PSP_CTRL_RIGHT))
-					boot_user_nav = 1;
 				/* Release on the user's press ONLY once the boot slide can no
 				   longer steal focus: we've caught its bounce (bounces>=1), or
 				   Game is itself the rightmost column so there's no slide to
@@ -2036,8 +2422,10 @@ static int boot_focus_thread(SceSize args, void *argp)
 							row = 0;
 					}
 					if (row >= 0) {
+						note_programmatic_cursor_move();
 						NavigateTopMenuFunc((void *)scene_ctx,
 							game_disp, row);
+						note_programmatic_cursor_move();
 						navigated = 1;
 						on_game = 0;
 						if (done && !start_at_ms_flag)
@@ -2081,6 +2469,11 @@ static int start_at_ms_thread(SceSize args, void *argp)
 	for (i = 0; i < 400; i++) {        /* 400 * 25ms = ~10s cap */
 		if (!boot_hide_for_ms)
 			break;
+		/* The user navigated away before Game was ever focused: that signal
+		   will never arrive, so stop waiting and re-add the hidden items now
+		   rather than leaving the Game column short for the full 10s cap. */
+		if (start_at_boot_cancelled)
+			break;
 		if (scene_ctx) {
 			obj = *(u32 *)(scene_ctx + 0xA6C);
 			if (obj && *(int *)(obj + 0x338) == start_ms_game_index)
@@ -2095,6 +2488,23 @@ static int start_at_ms_thread(SceSize args, void *argp)
 	   row isn't rebuilt and there's no blink. (The calls route through our
 	   filter via the prologue patch; boot_hide_for_ms is now clear so they
 	   pass through and get added.) */
+	/* Hand-off point. ms_row 0 with the cursor already on it means the boot-hide
+	   did its job and nothing had to move; anything else means the landing came
+	   from a park and was therefore visible. */
+#ifdef XMBIH_LOG
+	{
+		u32 o = scene_ctx ? *(u32 *)(scene_ctx + 0xA6C) : 0;
+		int gc = adjust_topitem_for_hidden_categories(5);
+		xlog("boot-hide lifted: col=%d ms_row=%d cur_row=%d captured(ark=%d umd=%d gamedl=%d sd=%d)",
+			o ? *(int *)(o + 0x338) : -1,
+			(scene_ctx && FindMediaRowFunc) ?
+				FindMediaRowFunc((void *)scene_ctx, gc, MS_MEDIA_GROUP) : -1,
+			(o && TopcatPositionFunc) ?
+				TopcatPositionFunc((void *)o, *(int *)(o + 0x338)) : -1,
+			captured_ark_count, umd_captured, gamedl_captured,
+			savedata_captured);
+	}
+#endif
 	boot_hide_for_ms = 0;
 	if (game_ctx_captured) {
 		int k;
@@ -2137,6 +2547,8 @@ static int start_at_ms_thread(SceSize args, void *argp)
 		int gcol0 = adjust_topitem_for_hidden_categories(5);
 		int w;
 		for (w = 0; w < 28; w++) {          /* ~0.85s @ 30ms */
+			if (start_at_boot_cancelled)
+				break;
 			u32 obj0 = *(u32 *)(scene_ctx + 0xA6C);
 			int msr0 = FindMediaRowFunc((void *)scene_ctx, gcol0,
 				MS_MEDIA_GROUP);
@@ -2193,7 +2605,9 @@ static int start_at_ms_thread(SceSize args, void *argp)
 			   job is done -- firing it again would override the user's own
 			   navigation (their d-pad press can land before boot_focus's
 			   coarse poll notices, so we must not rely on boot_user_nav here). */
-			if (!boot_ms_established) {
+			/* start_at_boot_cancelled: a d-pad press moved the cursor before
+			   we got here -- the user is driving now, so never park. */
+			if (!boot_ms_established && !start_at_boot_cancelled) {
 				scroll_game_col_to_row(gcol, ms_row);
 				boot_ms_established = 1;
 			}
@@ -2234,6 +2648,11 @@ static int start_at_ms_thread(SceSize args, void *argp)
 				   when the user is NOT pressing) is preserved by the j<ms_win gate
 				   on the UMD re-snap and the natural-exit test below. */
 				if (boot_user_nav && boot_ms_established)
+					break;
+				/* The user took control before the snap ever landed: the
+				   hold (including its force-park branch below, which runs
+				   precisely while MS is NOT established) must not run at all. */
+				if (start_at_boot_cancelled)
 					break;
 				obj = *(u32 *)(scene_ctx + 0xA6C);
 				ar = obj ? *(u32 *)(obj + 0x360) : 0;
@@ -2329,7 +2748,7 @@ static const char *top_category_names[8] = {
 void ClearCaches()
 {
 	sceKernelDcacheWritebackAll();
-	kuKernelIcacheInvalidateAll();
+	sceKernelIcacheInvalidateAll();
 }
 
 int cfg(char *category, char *fmt)
@@ -2435,8 +2854,11 @@ static int extras_hidden_by_region(void)
 		GetSEConfigExFunc get_se_config_ex;
 
 		fake_region_loaded = 1;
-		get_se_config_ex = (GetSEConfigExFunc)sctrlHENFindFunction(
-			"SystemCtrlForUser", "SystemCtrlForUser", SE_CONFIG_EX_NID);
+		/* Call sctrlSEGetConfigEx directly rather than resolving it through
+		   sctrlHENFindFunction: Adrenaline <=7 exports sctrlSEGetConfigEx but
+		   NOT sctrlHENFindFunction, so importing the resolver made the whole
+		   PRX unloadable there (see the import audit in OnModuleStart). */
+		get_se_config_ex = (GetSEConfigExFunc)sctrlSEGetConfigEx;
 		if (get_se_config_ex) {
 			SEConfig se_config;
 			memset(&se_config, 0, sizeof(se_config));
@@ -2687,16 +3109,42 @@ int skip(SceVshItem *item, int location)
 	   from vshmain's runtime context -- the same context the (working)
 	   scene-dump thread was created from. Creating it from OnModuleStart
 	   (much earlier) produced a thread that never ran. */
-	/* On Adrenaline this item-walk context rejects sceKernelCreateThread
-	   (0x800200d3), so the thread is instead created from PatchVshMain (see
-	   spawn_readd_thread). Only use the lazy skip() spawn off Adrenaline. */
-	if (!g_adrenaline && start_at_ms_flag && !ms_thread_started) {
+	/* On Adrenaline this item-walk context rejects a KERNEL-attr
+	   sceKernelCreateThread (0x800200d3), so on Adrenaline 8/Epinephrine the
+	   thread is created from PatchVshMain instead. Only use the lazy skip()
+	   spawn off Adrenaline -- but "off Adrenaline" is what g_adrenaline means
+	   only on 8+. On Adrenaline <=7 g_adrenaline is 0 (v7 ships no xmbctrl, so
+	   nothing hijacks the AddVshItem prologue and the probe correctly reports
+	   0), so THIS is the path v7 takes, and it must work there too.
+
+	   Hence xmbih_create_thread rather than a bare sceKernelCreateThread: attr 0
+	   makes a KERNEL thread, and the plugin's entry is a USER address on
+	   Adrenaline (~0x09ff0000), so creation fails with ILLEGAL_ADDR and the
+	   helper's PSP_THREAD_ATTR_USER retry is what gets it accepted. Attr 0 is
+	   still tried first, so the real-PSP path is byte-for-byte unchanged.
+
+	   This is why START_AT_MEMORY_STICK was inconsistent on a v7 cold boot but
+	   reliable on wake: wake parks from wake_park_thread, which already used the
+	   helper (as does boot_focus_thread -- which is why the column still snapped
+	   to Game sometimes while the Memory-Stick park never happened), whereas the
+	   owner of the boot re-add/park/hold could never be created at all.
+
+	   Latch ms_thread_started only on SUCCESS, so a transient failure is retried
+	   on a later skip() instead of silently disabling START_AT for the whole
+	   boot. Bounded, so a permanently-failing create cannot spin on every one of
+	   the hundreds of item adds. */
+	if (!g_adrenaline && start_at_ms_flag && !ms_thread_started &&
+	    ms_thread_attempts < 8) {
 		SceUID tid;
-		ms_thread_started = 1;
-		tid = sceKernelCreateThread("xmbih_show_savedata",
-			start_at_ms_thread, 0x18, 0x1000, 0, NULL);
-		if (tid >= 0)
+		ms_thread_attempts++;
+		tid = xmbih_create_thread("xmbih_show_savedata",
+			start_at_ms_thread, 0x18, 0x1000);
+		xlog("readd thread (lazy skip ctx) attempt %d -> %x",
+			ms_thread_attempts, (u32)tid);
+		if (tid >= 0) {
+			ms_thread_started = 1;
 			sceKernelStartThread(tid, 0, NULL);
+		}
 	}
 
 	/* Boot-into-Game (see boot_focus_thread): spawned from the same vshmain
@@ -2762,6 +3210,13 @@ int skip(SceVshItem *item, int location)
 			memcpy(&captured_umd, item, sizeof(SceVshItem));
 			umd_captured = 1;
 		}
+		/* The decisive line for "does the cursor land on Memory Stick, or move
+		   there afterwards". Each of these is a Game item being withheld during
+		   the boot walk so MS ends up row 0 and the cursor lands on it with no
+		   visible movement (the ARK/real-PSP behaviour). No boot-hide lines in
+		   the log means this path never ran and the landing is being done by a
+		   visible park instead. */
+		xlog("boot-hide: withholding %s (loc=%d)", item->text, location);
 		return 0;
 	}
 
@@ -3390,23 +3845,109 @@ static int IconGetTexWrap(void *buf, void *atlas, void *entry)
 }
 
 
+/* True if `insn` transfers control, i.e. has a delay slot. Used to decide
+   whether the two words we relocate out of the AddVshItem prologue can safely
+   be followed by our trampoline's `j back+8`: a jump landing in another
+   jump's delay slot is architecturally undefined on MIPS, which is how a
+   foreign lui/jr-style hook turns our prologue patch into a boot crash. */
+static int mips_is_branch(u32 insn)
+{
+	u32 op = insn >> 26;
+
+	if (op == 0x02 || op == 0x03)            /* J, JAL */
+		return 1;
+	if (op == 0x01)                          /* REGIMM: BLTZ/BGEZ/BLTZAL/... */
+		return 1;
+	if (op >= 0x04 && op <= 0x07)            /* BEQ/BNE/BLEZ/BGTZ */
+		return 1;
+	if (op >= 0x14 && op <= 0x17)            /* BEQL/BNEL/BLEZL/BGTZL */
+		return 1;
+	if (op == 0x00) {                        /* SPECIAL */
+		u32 funct = insn & 0x3F;
+		if (funct == 0x08 || funct == 0x09)  /* JR, JALR */
+			return 1;
+	}
+	if ((op == 0x10 || op == 0x11 || op == 0x12) &&
+	    ((insn >> 21) & 0x1F) == 0x08)       /* BC0/BC1/BC2 cond. branches */
+		return 1;
+	return 0;
+}
+
 void PatchVshMain(u32 text_addr)
 {
-	/* Adrenaline (PSP-emu on PS Vita) ships EPI-XmbControl, which HIJACKs the
+	int prologue_relocatable;
+	int adrenaline_present = 0;
+	/* Adrenaline (PSP-emu on PS Vita) ships a CEF whose XMB patcher HIJACKs the
 	   AddVshItem prologue at text_addr+0x22648 -- the SAME address our Layer-2
 	   prologue patch targets (patch[0]). On real ARK, xmbctrl patches the
-	   CALLSITE instead, so the two coexist; on Adrenaline both fight over the
-	   prologue and the XMB crashes while building items. When EPI-XmbControl is
-	   present, skip our prologue patch and rely on the callsite wrapper path so
-	   we don't collide. (EPI-XmbControl has already started by the time
-	   vsh_module -- and thus this function -- runs, so it is findable here.) */
-	int adrenaline_present;
+	   CALLSITE instead, so the two coexist; on Adrenaline both own the prologue
+	   and g_adrenaline switches us to the chokepoint-only behavior that keeps
+	   them from colliding.
+
+	   Detect that by MODULE NAME for a CEF that patches AFTER us (nothing is
+	   observable in memory yet at this point), and by the PROLOGUE ITSELF for
+	   one that patches BEFORE us. Either detector firing is enough.
+
+	   "EPI-XmbControl" is Epinephrine's module (Adrenaline 8+, confirmed against
+	   cef/core/xmbctrl/src/main.c on isage/Adrenaline master). Adrenaline <=7
+	   has NO xmbctrl in its tree at all -- so g_adrenaline=0 there is CORRECT,
+	   and the name list needs no v7 entry. Do NOT add Total_Noob's standalone
+	   "XMBControl"/xmbctrl plugin here either: on real ARK that one patches
+	   CALLSITES and must keep the real-PSP path. */
+	/* Detector two: read the prologue. A CEF that patched BEFORE us has already
+	   planted a J/JAL there, which no stock vshmain has -- so that alone marks
+	   another XMB patcher regardless of what its module is called, covering the
+	   CEFs we have no name for (and any future one).
+
+	   Then decide whether our own prologue patch is SAFE to install. We relocate
+	   words [0] and [1] into add_vsh_trampoline and append `j real+8`. That is
+	   fine for a stock prologue, and fine for a plain `j handler` + nop hook
+	   (the clone just tail-jumps into that handler, which runs the real prologue
+	   from its own trampoline). It is NOT fine when word [1] is itself a control
+	   transfer -- the classic `lui at,hi / jr at / nop` hook -- because our
+	   appended `j` then sits in that jr's delay slot: undefined, and it faults
+	   during the boot item walk before the XMB ever renders. In that case skip
+	   Layer 2 entirely and run on the callsite wrappers alone. Losing item
+	   compaction beats not booting. */
 	{
-		SceModule2 epi;
-		adrenaline_present =
-			(kuKernelFindModuleByName("EPI-XmbControl", &epi) >= 0);
+		u32 real_addvsh = text_addr + patch[0];
+		u32 w0 = _lw(real_addvsh);
+		u32 w1 = _lw(real_addvsh + 4);
+		u32 op0 = w0 >> 26;
+		int hooked = (op0 == 0x02 || op0 == 0x03);
+		/* A function entry. Every 6.x vshmain AddVshItem opens by making its
+		   stack frame -- `addiu sp,sp,-N` (6.60: 27bdffc0, verified against
+		   flash0's vshmain at 0x22648). */
+		int entry = ((w0 & 0xFFFF0000) == 0x27BD0000) && (w0 & 0x8000);
+
+		/* VALIDATE THE OFFSET MAP BEFORE WRITING ANYTHING. patch[] is selected
+		   from sceKernelDevkitVersion(), which is a claim about the FIRMWARE --
+		   not proof about the vshmain actually mapped in front of us. A CEF that
+		   reports one version while running another firmware's vshmain (or any
+		   build we have no table for) sends every text_addr+0xNNNN into the
+		   middle of unrelated code, and MAKE_CALL then plants jumps there: the
+		   XMB faults during the boot item walk, before it ever renders.
+		   So: if patch[0] is neither a function entry nor an existing hook, the
+		   map is wrong for this vshmain -- bail out and patch NOTHING. The
+		   plugin does nothing instead of bricking the boot, which is the correct
+		   failure mode and is what makes adding LME/PRO/future CEFs safe to try:
+		   a wrong table degrades to inert rather than to a crash. */
+		xlog("PatchVshMain: text=%x prologue w0=%x w1=%x entry=%d hooked=%d",
+			text_addr, w0, w1, entry, hooked);
+
+		if (!entry && !hooked) {
+			xlog("OFFSET MAP MISMATCH -> patching nothing");
+			return;
+		}
+
+		if (hooked)
+			adrenaline_present = 1;
+		prologue_relocatable = !mips_is_branch(w1);
 	}
+
 	g_adrenaline = adrenaline_present;
+	xlog("cfw probe: g_adrenaline=%d prologue_relocatable=%d",
+		g_adrenaline, prologue_relocatable);
 
 
 	vsh_text_addr = text_addr;
@@ -3430,7 +3971,7 @@ void PatchVshMain(u32 text_addr)
 	   (EPI wrapper -> our filter -> real) rather than collide. Skipping it broke
 	   item column-compaction, so it must run. */
 	xmbctrl_triggered = 0;
-	{
+	if (prologue_relocatable) {
 		u32 real_addvsh = text_addr + patch[0];
 		add_vsh_trampoline[0] = _lw(real_addvsh);
 		add_vsh_trampoline[1] = _lw(real_addvsh + 4);
@@ -3442,14 +3983,29 @@ void PatchVshMain(u32 text_addr)
 	}
 
 	/* Permanently items */
+	xlog("prologue patch %s; patching callsite patch1",
+		prologue_relocatable ? "applied" : "SKIPPED");
 	MAKE_CALL(text_addr + patch[1], AddVshItemPatched);
 
 	if (topcat_count_patch) {
+		/* Instruction replacement, not a callsite: this overwrites
+		   `lw v1,0xA6C(s2)` and puts `move a0,s2` in the delay slot. Tell the
+		   DIAG audit so it does not report the non-JAL target as a bad site. */
+#ifdef XMBIH_LOG
+		xlog_patch_expect_nonjal = 1;
+#endif
 		MAKE_CALL(text_addr + topcat_count_patch, AdjustTopCategoryCountAndGetCount);
+#ifdef XMBIH_LOG
+		xlog_patch_expect_nonjal = 0;
+#endif
 		_sw(0x02402021, text_addr + topcat_count_patch + 4);
 	}
 
-	if (devkit == FW(0x660)) {
+	/* 6.60 and 6.61 share one vshmain offset map (see the switch in
+	   module_start): everything below was measured on 6.61. */
+	if (devkit == FW(0x660) || devkit == FW(0x661)) {
+		xlog("entering 660/661 block (paf_text=%x start_at_ms=%d)",
+			paf_text_addr, start_at_ms_flag);
 		TopcatSelectShiftedFunc = (int (*)(void *, int, int))(text_addr + 0x22998);
 		TopcatPositionFunc = (int (*)(void *, int))(text_addr + 0x3F4E0);
 		/* paf list primitives for the post-boot park-on-Memory-Stick jump
@@ -3472,7 +4028,7 @@ void PatchVshMain(u32 text_addr)
 			   directly), so normal XMB feel is unchanged. */
 			_sw(0x3C014100, text_addr + 0x22478);   /* lui at,0x4100 (8.0f) */
 			sceKernelDcacheWritebackAll();
-			kuKernelIcacheInvalidateAll();
+			sceKernelIcacheInvalidateAll();
 		}
 		/* Disc-focus column fix: the only 0x2240C caller (see
 		   NavigateTopMenuAdjusted). */
@@ -3485,15 +4041,15 @@ void PatchVshMain(u32 text_addr)
 		   compacted disc-focus stays non-dispatching (its historical
 		   behavior), covered by the boot watchdog / wake park instead. */
 		/* Resolve paf's set-row-with-relayout for clean snaps (see the
-		   declaration). paf is 6.60's scePaf_Module, loaded before
-		   vshmain. */
-		{
-			SceModule2 paf_mod;
-			if (kuKernelFindModuleByName("scePaf_Module", &paf_mod) >= 0 &&
-			    paf_mod.text_addr) {
-				paf_list_setrow_addr = paf_mod.text_addr + 0x10DD1C;
-			}
-		}
+		   declaration). paf is 6.60's scePaf_Module, loaded before vshmain --
+		   so OnModuleStart has already handed us its text_addr and we do not
+		   need kuKernelFindModuleByName (absent on Adrenaline <=7, where
+		   importing it made the whole PRX unloadable). If paf started before
+		   our own module registered its handler, paf_text_addr stays 0 and the
+		   snap falls back to the native single-step animation, which every
+		   scroll_game_col_to_row caller already handles. */
+		if (paf_text_addr)
+			paf_list_setrow_addr = paf_text_addr + 0x10DD1C;
 
 		/* Boot window for the START_AT disc-focus redirect -- armed only
 		   when a disc is ALREADY in the drive: with an empty tray, any
@@ -3704,16 +4260,28 @@ void PatchVshMain(u32 text_addr)
 		   returns NULL and the old unconditional deref crashed the whole XMB at
 		   boot. The UMD-Update-icon hide is meaningless without a UMD drive, so
 		   simply skip it when the driver is absent. */
-		PspIoDrv* umddrv = sctrlHENFindDriver("isofs");
+		PspIoDrv* umddrv;
+
+		xlog("calling sctrlHENFindDriver(isofs)");
+		umddrv = sctrlHENFindDriver("isofs");
+		xlog("isofs drv=%x funcs=%x", (u32)umddrv,
+			umddrv ? (u32)umddrv->funcs : 0);
 		if (umddrv && umddrv->funcs) {
 			umdIoOpen = umddrv->funcs->IoOpen;
 			umddrv->funcs->IoOpen = umdIoOpenPatched;
 		}
 	}
 
+	xlog("callsite patches done: %d sites, %d anomalous",
+		xlog_patch_total, xlog_patch_anomalies);
+
+	xlog("PatchTopCategories: entering");
 	PatchTopCategories(text_addr);
+	xlog("PatchTopCategories: done (%d sites, %d anomalous)",
+		xlog_patch_total, xlog_patch_anomalies);
 
 	ClearCaches();
+	xlog("caches cleared; PatchVshMain complete");
 
 	/* Adrenaline: the lazy skip()-context spawn of the START_AT re-add thread is
 	   rejected there (sceKernelCreateThread -> 0x800200d3). Create it here, from
@@ -3731,10 +4299,12 @@ void PatchVshMain(u32 text_addr)
 		ms_thread_started = 1;
 		tid = xmbih_create_thread("xmbih_readd", start_at_ms_thread,
 			0x18, 0x1000);
+		xlog("readd thread create -> %x", (u32)tid);
 		if (tid >= 0)
 			sceKernelStartThread(tid, 0, NULL);
 	}
 
+	xlog("PatchVshMain: RETURNING to vsh_module start");
 }
 
 int OnModuleStart(SceModule2 *mod)
@@ -3751,6 +4321,15 @@ int OnModuleStart(SceModule2 *mod)
 	char *modname = mod->modname;
 	u32 text_addr = mod->text_addr;
 
+	xlog("mod: %s text=%x", modname, text_addr);
+
+	/* Capture paf's load address as it starts, so we never have to look a
+	   module up by name (see PatchVshMain: kuKernelFindModuleByName does not
+	   exist on Adrenaline <=7). paf starts before vsh_module, so this is set
+	   by the time PatchVshMain reads it. */
+	if(strcmp(modname, "scePaf_Module") == 0)
+		paf_text_addr = text_addr;
+
 	if(strcmp(modname, "vsh_module") == 0) {
 		vsh_seg1_addr = mod->segmentaddr[1];
 		vsh_seg1_size = mod->segmentsize[1];
@@ -3760,22 +4339,124 @@ int OnModuleStart(SceModule2 *mod)
 	return ret;
 }
 
+/* Publish the resolved Game column for Categories Lite (xmbih.state, beside
+   xmbih.ini). CL previously re-derived this by reading xmbih.ini itself and
+   applying the shift only if its start-module handler happened to witness a
+   module named "XMBIH" starting -- two independent guesses that must agree with
+   what XMBIH actually did. They didn't: on Adrenaline <=7 XMBIH's module_start
+   returned -1 (devkit 6.61 missing from the offset table) yet CL still saw the
+   module load, shifted Game to 4, and looked for a column XMBIH had never moved.
+   The file is written ONLY once XMBIH is certain it will patch, and REMOVED on
+   every inert path, so "no file" unambiguously means "no shift" -- CL cannot
+   desync from us again. Written in module_start, which the boot log confirms
+   completes before vsh_module starts and therefore before CL's first
+   get_item_location(). */
+static char state_path[64];
+
+static void set_state_path(void)
+{
+	int n;
+
+	strcpy(state_path, ini_path);
+	n = strlen(state_path);
+	if (n >= 4)
+		strcpy(state_path + n - 4, ".state");
+}
+
+static void clear_xmbih_state(void)
+{
+	set_state_path();
+	sceIoRemove(state_path);
+}
+
+static void write_xmbih_state(int game_disp)
+{
+	char buf[32];
+	int n = 0;
+	SceUID fd;
+
+	set_state_path();
+	sceIoRemove(state_path);
+	strcpy(buf, "GAME_TOPITEM=");
+	n = strlen(buf);
+	buf[n++] = (char)('0' + (game_disp < 0 || game_disp > 9 ? 5 : game_disp));
+	buf[n++] = '\n';
+
+	fd = sceIoOpen(state_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+	if (fd < 0)
+		return;
+	sceIoWrite(fd, buf, n);
+	sceIoClose(fd);
+}
+
 int module_start(SceSize args, void *argp)
 {
-	devkit = sceKernelDevkitVersion();
-	psp_model = kuKernelGetModel();
-
-
 	/* Make ini Path */
 	strcpy(ini_path, argp);
 	strrchr(ini_path, '/')[1] = 0;
 	strcpy(ini_path + strlen(ini_path), "xmbih.ini");
 
+#ifdef XMBIH_LOG
+	/* Log beside the ini, so it lands on ms0: or ef0: automatically. If this
+	   file does not exist at all after a crash, module_start never ran -- the
+	   loader rejected the PRX (unresolved import / bad module) and nothing
+	   below is implicated. */
+	strcpy(xlog_path, ini_path);
+	strcpy(xlog_path + strlen(xlog_path) - 4, ".log");
+	{
+		SceUID fd = sceIoOpen(xlog_path,
+			PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+		if (fd >= 0)
+			sceIoClose(fd);
+	}
+#endif
+	xlog("=== XMBIH DIAG " XMBIH_BUILD_TAG " ===");
+	xlog("module_start: entered, argp=%s", (const char *)argp);
+#ifdef XMBIH_LOG
+	/* Prove the ini is where we think it is and is readable. If open<0 the
+	   whole config silently defaults to 0 -- which looks exactly like "the
+	   plugin ignores my settings", and desyncs Categories Lite, which reads
+	   the same file itself and WILL see the hides we missed. */
+	{
+		SceUID f = sceIoOpen(ini_path, PSP_O_RDONLY, 0);
+		xlog("ini path=%s open=%d", ini_path, (int)f);
+		if (f >= 0) {
+			char head[64];
+			int got = sceIoRead(f, head, sizeof(head) - 1);
+			sceIoClose(f);
+			if (got > 0) {
+				int q;
+				head[got] = 0;
+				for (q = 0; q < got; q++)
+					if (head[q] == '\r' || head[q] == '\n')
+						head[q] = '|';
+				xlog("ini first bytes: %s", head);
+			} else {
+				xlog("ini read returned %d", got);
+			}
+		}
+	}
+#endif
 
+	devkit = sceKernelDevkitVersion();
+	xlog("devkit=%x (660=%x 661=%x)", devkit, FW(0x660), FW(0x661));
+	psp_model = kuKernelGetModel();
+	xlog("model=%d", psp_model);
 
-
+	/* Resolve the fake VSH region NOW instead of letting remap_ark_topitem
+	   trigger it lazily during the vsh item walk. The call is unchanged and its
+	   result is cached (fake_region_loaded), so the later use is just a flag
+	   read -- but on Adrenaline <=7 sctrlSEGetConfigEx faults when it is first
+	   entered from inside the item build, taking the XMB down before it renders.
+	   game-categories-lite hit exactly this and fixed it the same way (vshitem.c
+	   gc_prime_xmbih_detection). A safe no-op everywhere the lazy call already
+	   worked. The two lines around it bracket the call: a log that stops after
+	   "priming" pins the fault on sctrlSEGetConfigEx itself. */
+	xlog("priming fake-region: calling sctrlSEGetConfigEx");
+	xlog("fake-region primed: extras_hidden=%d", extras_hidden_by_region());
 
 	start_power_callbacks();
+	xlog("power callbacks started");
 
 	/* Global */
 	set[0] = cfg(global_category, "HIDE_ALL_SETTINGS");
@@ -3948,7 +4629,18 @@ int module_start(SceSize args, void *argp)
 			patch[12] = 0x2AD18;
 			break;
 
+		case FW(0x661):
 		case FW(0x660):
+			/* These offsets were derived from a 6.61 vshmain -- "Flash0
+			   decrypted/vsh/etc/version.txt" in this repo reads
+			   `release:6.61 ... 0x06060110`, and 0x22648 disassembles there to
+			   AddVshItem's `addiu sp,sp,-64` prologue. They were only ever
+			   labelled 660 because ARK-4/ARK-5 SPOOF sceKernelDevkitVersion()
+			   to 6.60 while running 6.61 firmware, so 661 never reached this
+			   switch. Adrenaline reports the true 0x06060110 and fell through
+			   to `default: return -1` -- the plugin never started at all
+			   (hardware log: "UNSUPPORTED devkit=6060110"). Same vshmain, same
+			   offsets, so 661 shares the 660 case. */
 			/* codestation */
 			patch[0] = 0x22648;
 			patch[1] = 0x20EFC;
@@ -3968,17 +4660,38 @@ int module_start(SceSize args, void *argp)
 			break;
 			
 		default:
+			xlog("UNSUPPORTED devkit=%x -> module_start returns -1", devkit);
+			clear_xmbih_state();   /* we patch nothing: CL must not shift */
 			return -1;
 	}
+	xlog("offsets ok: patch0=%x patch1=%x topcat=%x",
+		patch[0], patch[1], topcat_count_patch);
 
 	top_category_hidden_count = get_top_category_hidden_count();
 	top_category_runtime_obj = 0;
 
+	/* The decisive line: what XMBIH actually parsed, and the Game column index
+	   it derived. Categories Lite computes the same number independently from
+	   the same file (vshitem.c load_xmbih_shift); if game_disp here is not what
+	   CL landed on, that disagreement IS the "CL stopped working" bug. */
+	xlog("ini parsed: use_plugin=%d start_at_ms=%d hide_all=%d",
+		set[55], start_at_ms_flag, set[54]);
+	xlog("ini hides: extras=%d photo=%d music=%d video=%d game=%d net=%d psn=%d",
+		set[1], set[2], set[3], set[56], set[4], set[5], set[6]);
+	xlog("hidden_count=%d -> game_disp=%d (CL must agree)",
+		top_category_hidden_count, adjust_topitem_for_hidden_categories(5));
+
 	if (!set[55]) {
+		xlog("USE_PLUGIN=0 -> inert, no vshmain patching");
+		clear_xmbih_state();   /* we patch nothing: CL must not shift */
 		return 0;
 	}
 
+	xlog("registering start-module handler");
 	previous = sctrlHENSetStartModuleHandler(OnModuleStart);
+	write_xmbih_state(adjust_topitem_for_hidden_categories(5));
+	xlog("handler registered, state=%s game_topitem=%d", state_path,
+		adjust_topitem_for_hidden_categories(5));
 
 
 	return 0;

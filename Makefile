@@ -3,7 +3,7 @@ OBJS = main.o minIni.o
 
 MININI_DEFINES = -DNDEBUG -DINI_READONLY -DINI_FILETYPE=SceUID -DPORTABLE_STRNICMP -DINI_NOFLOAT
 
-CFLAGS = -Os -G0 -Wall -std=gnu99 -fshort-wchar -fno-pic -mno-check-zero-division $(MININI_DEFINES) -DKPRINTF_ENABLED -DCONFIG_6xx=1
+CFLAGS = -Os -G0 -Wall -std=gnu99 -fshort-wchar -fno-pic -mno-check-zero-division $(MININI_DEFINES) -DKPRINTF_ENABLED -DCONFIG_6xx=1 $(EXTRA_DEFINES)
 CXXFLAGS = $(CFLAGS) -fno-exceptions -fno-rtti
 ASFLAGS = $(CFLAGS)
 
@@ -35,3 +35,14 @@ all: install-release
 install-release: $(TARGET).prx
 	@mkdir -p release
 	cp -f $(TARGET).prx release/$(TARGET).prx
+
+# Boot-trace build. Writes xmbih.log next to xmbih.ini, one fsync'd line per
+# stage, so a crash leaves the last thing that ran as the final line.
+# Builds under a DIFFERENT target name and cleans on both sides, so it can
+# never race or clobber the canonical release/xmbih.prx.
+.PHONY: diag
+diag:
+	$(MAKE) clean
+	$(MAKE) TARGET=xmbih-DIAG EXTRA_DEFINES=-DXMBIH_LOG=1
+	$(MAKE) clean
+	@echo "built xmbih-DIAG.prx (rename to xmbih.prx on the device)"
