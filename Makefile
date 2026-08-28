@@ -36,7 +36,7 @@ install-release: $(TARGET).prx
 	@mkdir -p release
 	cp -f $(TARGET).prx release/$(TARGET).prx
 
-# Boot-trace build. Writes xmbih.log next to xmbih.ini, one fsync'd line per
+# Boot-trace build. Writes xmbih.txt next to xmbih.ini, one fsync'd line per
 # stage, so a crash leaves the last thing that ran as the final line.
 # Builds under a DIFFERENT target name and cleans on both sides, so it can
 # never race or clobber the canonical release/xmbih.prx.
@@ -46,3 +46,47 @@ diag:
 	$(MAKE) TARGET=xmbih-DIAG EXTRA_DEFINES=-DXMBIH_LOG=1
 	$(MAKE) clean
 	@echo "built xmbih-DIAG.prx (rename to xmbih.prx on the device)"
+
+# Single-write hook-chain probe. Its runtime behavior otherwise matches the
+# production build, so timing-sensitive boot failures are not hidden by the
+# full diagnostic's per-item and per-UMD filesystem traffic.
+.PHONY: chain-probe
+chain-probe:
+	$(MAKE) clean
+	$(MAKE) TARGET=xmbih-CHAIN EXTRA_DEFINES=-DXMBIH_CHAIN_PROBE=1
+	$(MAKE) clean
+	@echo "built xmbih-CHAIN.prx (rename to xmbih.prx on the device)"
+
+# Production-timing isolation builds for the PRO+Categories-Lite inserted-UMD
+# crash. Neither writes a diagnostic log. Test NO-BOOT-ASYNC first; if it still
+# crashes, test NO-MEDIA-REMOVE to isolate the synchronous shifted-removal path.
+.PHONY: isolate-no-boot-async isolate-no-media-remove
+isolate-no-boot-async:
+	$(MAKE) clean
+	$(MAKE) TARGET=xmbih-ISO-NO-BOOT-ASYNC EXTRA_DEFINES=-DXMBIH_ISOLATE_NO_BOOT_ASYNC=1
+	$(MAKE) clean
+	@echo "built xmbih-ISO-NO-BOOT-ASYNC.prx (rename to xmbih.prx on the device)"
+
+isolate-no-media-remove:
+	$(MAKE) clean
+	$(MAKE) TARGET=xmbih-ISO-NO-MEDIA-REMOVE EXTRA_DEFINES=-DXMBIH_ISOLATE_NO_MEDIA_REMOVE=1
+	$(MAKE) clean
+	@echo "built xmbih-ISO-NO-MEDIA-REMOVE.prx (rename to xmbih.prx on the device)"
+
+# No-log production-timing candidate: on non-ARK CFW with Categories Lite,
+# START_AT uses a settled focus owner and native row movement (no item replay).
+.PHONY: pro-start-candidate
+pro-start-candidate:
+	$(MAKE) clean
+	$(MAKE) TARGET=xmbih-PRO-START
+	$(MAKE) clean
+	@echo "built xmbih-PRO-START.prx (rename to xmbih.prx on the device)"
+
+# Full crash-preserving trace of the PRO synchronous UMD candidate. Human-
+# readable output is xmbih.txt beside xmbih.ini.
+.PHONY: pro-sync-umd-log
+pro-sync-umd-log:
+	$(MAKE) clean
+	$(MAKE) TARGET=xmbih-PRO-SYNC-UMD-LOG EXTRA_DEFINES=-DXMBIH_LOG=1
+	$(MAKE) clean
+	@echo "built xmbih-PRO-SYNC-UMD-LOG.prx; writes xmbih.txt"

@@ -37,6 +37,7 @@
 #include <pspumd.h>
 #include <systemctrl.h>
 #include <systemctrl_se.h>
+#include <ark.h>
 #include <main.h>
 #include <pspctrl.h>
 
@@ -53,6 +54,67 @@ static int top_category_hidden_count;
    item's column index for hidden categories -- so the filter must do that shift
    itself. On real ARK this stays 0 and the filter leaves normal items alone. */
 static int g_adrenaline;
+/* Categories Lite must patch vshmain before XMBIH. Record its actual loaded
+   text range from the start-module notification so an AddVshItem entry jump
+   into that module is recognized as Categories Lite, not mislabeled as
+   EPI-XmbControl/Adrenaline. ASLR-safe and independent of CL build offsets. */
+static volatile u32 categories_lite_text_addr;
+static volatile u32 categories_lite_text_size;
+#define CL_ADDVSH_STUB_DELTA 0x39B4
+/* Latched only after the AddVshItem owner has been positively identified as
+   Categories Lite. START_AT uses this to keep the synchronous UMD add/select
+   transaction intact: withholding the UMD row while vshmain continues through
+   its select/position/asset stages leaves those stages operating on no row and
+   races the later replay (observed as the PRO+CL inserted-UMD boot crash). */
+static volatile int categories_lite_hook_active;
+/* ARK publishes ARK_CONFIG_MAGIC at its fixed user-memory handoff address.
+   This is available before vshmain starts and does not depend on VSH plugin
+   order. Non-ARK CFWs do not need START_AT's ARK-item replay ordering. */
+static int g_ark_cfw;
+/* PRO revisions report 0x1001..0x1003, while the tested 6.61 PRO-C2 reports
+   0x1013. LME and Adrenaline report 0x1000. Keep the PRO UMD workaround behind
+   this runtime flag so the already-working ARK/LME paths are untouched. */
+static int g_pro_cfw;
+/* With CL on a non-ARK CFW, one focus worker owns START_AT after the native
+   UMD/list transaction has settled. The old boot-hide/re-add worker mutated
+   the Game list concurrently and crashes PRO as the UMD rows are committed. */
+static volatile int cl_focus_only_start_at;
+static volatile int cl_focus_only_pending;
+/* PRO+CL with an inserted UMD cannot safely let a focus worker mutate the Game
+   list while vshmain is committing media rows. Row movement therefore stays
+   on vshmain's asset thread; the delayed worker only holds the final column. */
+static volatile int pro_sync_umd_start_at;
+static volatile int pro_sync_umd_nav_done;
+/* Guards the one native row step issued from DiscAssetNeededWrap. That scroll
+   may synchronously request another asset, so the nested callback must observe
+   state only and never start a second scroll. */
+static volatile int pro_sync_umd_row_busy;
+static volatile int boot_umd_activity_seen;
+static volatile u32 boot_umd_activity_at;
+/* Categories Lite's multi-MS AddVshItem hook returns the row of the first MS
+   category. Its synthetic rows do not retain firmware media group 7, so this
+   is the authoritative START_AT row when FindMediaRow cannot identify one. */
+static volatile int cl_ms_target_row = -1;
+
+static void begin_boot_umd_activity(void)
+{
+	if (!cl_focus_only_start_at)
+		return;
+	boot_umd_activity_seen = 1;
+	boot_umd_activity_at = sceKernelGetSystemTimeLow();
+}
+
+static void note_boot_umd_activity(void)
+{
+	if (!cl_focus_only_start_at || !boot_umd_activity_seen)
+		return;
+	boot_umd_activity_at = sceKernelGetSystemTimeLow();
+}
+#ifdef XMBIH_ISOLATE_NO_BOOT_ASYNC
+#define XMBIH_BOOT_ASYNC_ALLOWED 0
+#else
+#define XMBIH_BOOT_ASYNC_ALLOWED 1
+#endif
 /* Set by a callsite wrapper immediately before it forwards an item to the real
    AddVshItem, so the prologue filter knows this item was ALREADY shifted+hidden
    by the wrapper and must not re-process it (double-shift/wrong-drop on
@@ -72,6 +134,103 @@ static volatile int game_ctx_captured;
 static void xlog(const char *fmt, ...);
 #else
 #define xlog(...)          do { } while (0)
+#endif
+
+static void disarm_pro_sync_umd_start_at(const char *reason)
+{
+	if (pro_sync_umd_start_at)
+		xlog("UMD PRO sync DISARM reason=%s", reason);
+	pro_sync_umd_start_at = 0;
+	pro_sync_umd_nav_done = 0;
+}
+
+#ifdef XMBIH_CHAIN_PROBE
+/* Production-timing hook probe: unlike XMBIH_LOG this writes exactly once and
+   adds no logging to the item/UMD/focus paths whose timing we are measuring. */
+static char chainlog_path[64];
+
+static int chainlog_hex(char *out, u32 value)
+{
+	static const char digits[] = "0123456789abcdef";
+	int i;
+
+	for (i = 7; i >= 0; i--)
+		*out++ = digits[(value >> (i * 4)) & 0xF];
+	return 8;
+}
+
+static void write_chain_probe(u32 real_addvsh, u32 entry0, u32 entry1,
+	u32 owner)
+{
+	char buf[384];
+	int n = 0, i;
+	SceUID fd;
+	u32 cl_base = 0, cl_stub = 0;
+	u32 owner_words[8];
+
+	if (!chainlog_path[0] || !owner)
+		return;
+	for (i = 0; i < 8; i++)
+		owner_words[i] = _lw(owner + i * 4);
+
+	/* Fingerprint the AddVshItemPatched entry in the bundled Categories Lite
+	   build. The first two instructions carry relocations, so use its stable
+	   stack-frame/store sequence. Offsets are trusted only after this signature
+	   and the trampoline's return jump both validate. */
+	if (owner_words[2] == 0x27BDFFD8 && owner_words[3] == 0xAFB30010 &&
+	    owner_words[4] == 0xAFB2000C && owner_words[5] == 0xAFB00004) {
+		static const u32 handler_off[] = { 0x46D0, 0x4700 };
+		static const u32 stub_off[] = { 0x8084, 0x80B4 };
+		u32 return_jump = 0x08000000 |
+			(((real_addvsh + 8) & 0x0FFFFFFC) >> 2);
+		for (i = 0; i < 2; i++) {
+			u32 candidate_base, candidate_stub;
+			if (owner < handler_off[i])
+				continue;
+			candidate_base = owner - handler_off[i];
+			candidate_stub = candidate_base + stub_off[i];
+			if (_lw(candidate_stub + 8) == return_jump &&
+			    _lw(candidate_stub + 12) == 0) {
+				cl_base = candidate_base;
+				cl_stub = candidate_stub;
+				break;
+			}
+		}
+	}
+
+#define CHAIN_TEXT(s) do { \
+	const char *p_ = (s); \
+	while (*p_) buf[n++] = *p_++; \
+} while (0)
+#define CHAIN_HEX(v) do { n += chainlog_hex(buf + n, (u32)(v)); } while (0)
+	CHAIN_TEXT("XMBIH CHAIN pro-cl-umd-atomic-1 real="); CHAIN_HEX(real_addvsh);
+	CHAIN_TEXT(" entry="); CHAIN_HEX(entry0); CHAIN_TEXT(","); CHAIN_HEX(entry1);
+	CHAIN_TEXT(" owner="); CHAIN_HEX(owner); CHAIN_TEXT(" code=");
+	for (i = 0; i < 8; i++) {
+		if (i) buf[n++] = ',';
+		CHAIN_HEX(owner_words[i]);
+	}
+	CHAIN_TEXT(" clbase="); CHAIN_HEX(cl_base);
+	CHAIN_TEXT(" clstub="); CHAIN_HEX(cl_stub);
+	if (cl_stub) {
+		CHAIN_TEXT(" saved="); CHAIN_HEX(_lw(cl_stub));
+		buf[n++] = ','; CHAIN_HEX(_lw(cl_stub + 4));
+		buf[n++] = ','; CHAIN_HEX(_lw(cl_stub + 8));
+		buf[n++] = ','; CHAIN_HEX(_lw(cl_stub + 12));
+	}
+	buf[n++] = '\n';
+#undef CHAIN_HEX
+#undef CHAIN_TEXT
+
+	fd = sceIoOpen(chainlog_path,
+		PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0777);
+	if (fd < 0)
+		return;
+	sceIoWrite(fd, buf, n);
+	sceIoClose(fd);
+}
+#else
+#define write_chain_probe(real, entry0, entry1, owner) do { } while (0)
 #endif
 
 /* Thread creation compatible with Adrenaline. On Adrenaline the plugin is loaded
@@ -110,17 +269,22 @@ static SceUID xmbih_create_thread(const char *name,
    stands down until it clears so its msgshare_ms re-add snaps don't fight the
    boot park or the user's own navigation during the settle. */
 static volatile int boot_settling = 0;
-/* Latched once the cursor has actually reached Game>Memory Stick. Until then
-   the boot forces MS and ignores early input (which is forgotten on landing);
-   after it, a fresh user press releases the boot holds. */
+/* Latched once the cursor has actually reached Game>Memory Stick. Input is
+   never ignored: the shared d-pad gate cancels before or after this point. */
 static volatile int boot_ms_established = 0;
-/* Latched when a user d-pad press has actually MOVED the XMB cursor before the
-   boot park reached Game>Memory Stick. Once the user has taken control of
-   navigation the whole START_AT_MEMORY_STICK boot snap is abandoned -- no park,
-   no hold, no column re-assert, no disc-focus redirect -- rather than forcing
-   MS first and releasing afterward. Boot-scoped: cleared on wake, since a
-   resume is a fresh "entering the XMB" that parks as usual. */
+/* A physical d-pad press is an unconditional cancellation boundary. Once
+   latched, no XMBIH-owned column navigate, row scroll, media settle, replay
+   park, or boot/wake correction may run again in this XMB session. It is reset
+   only for a genuinely new focus session (module load or wake). */
 static volatile int start_at_boot_cancelled = 0;
+static volatile int snap_cancelled_by_dpad = 0;
+/* LME's Recovery launcher restarts vshmain before presenting a failed-launch
+   dialog. That fresh scene has neither of the normal modal markers set yet,
+   so START_AT's new-boot workers would move the XMB behind the dialog and
+   steal its controls. Recovery leaves a one-shot handoff marker; the next
+   XMBIH instance consumes it and blocks all asynchronous focus work for that
+   one VSH session. */
+static volatile int recovery_return_guard = 0;
 /* Set to now + ~250ms whenever WE move the cursor (a park or a navigate we
    issue). The takeover watch below ignores cursor movement inside that window,
    so our own park isn't mistaken for the user's navigation when a direction
@@ -155,7 +319,7 @@ PSP_MODULE_INFO("XMBIH", 0x0007, 1, 3);
    confused for one another when comparing boots across CFWs. Bump it whenever
    you hand a new .prx to a tester. */
 #ifndef XMBIH_BUILD_TAG
-#define XMBIH_BUILD_TAG "adrenaline7-trace-1"
+#define XMBIH_BUILD_TAG "pro-sync-umd-log-6"
 #endif
 static char xlog_path[64];
 
@@ -165,8 +329,7 @@ static int xlog_num(char *out, u32 v, int base, int sgn)
 	int n = 0, i = 0;
 
 	if (sgn && (int)v < 0) {
-		*out++ = '-';
-		i = 1;
+		out[i++] = '-';
 		v = (u32)(-(int)v);
 	}
 	do {
@@ -219,6 +382,26 @@ static void xlog(const char *fmt, ...)
 		return;
 	sceIoWrite(fd, buf, n);
 	sceIoClose(fd);
+	/* A UMD fault can reset the VSH immediately after this call. Closing the
+	   file is not enough to guarantee the Memory Stick's filesystem cache has
+	   reached media, so force only the high-value crash breadcrumbs to disk.
+	   Doing this for every boot/item line would distort boot timing badly. */
+	if ((n >= 4 && buf[0] == 'U' && buf[1] == 'M' && buf[2] == 'D' &&
+	     buf[3] == ' ') ||
+	    (n >= 6 && buf[0] == 'F' && buf[1] == 'O' && buf[2] == 'C' &&
+	     buf[3] == 'U' && buf[4] == 'S' && buf[5] == ' ') ||
+	    (n >= 12 && buf[0] == 'm' && buf[1] == 'e' && buf[2] == 'd' &&
+	     buf[3] == 'i' && buf[4] == 'a' && buf[5] == ' ' &&
+	     buf[6] == 'r' && buf[7] == 'e' && buf[8] == 'm' &&
+	     buf[9] == 'o' && buf[10] == 'v' && buf[11] == 'e')) {
+		char dev[5];
+		dev[0] = xlog_path[0];
+		dev[1] = xlog_path[1];
+		dev[2] = xlog_path[2];
+		dev[3] = xlog_path[3];
+		dev[4] = 0;
+		sceIoSync(dev, 0);
+	}
 }
 
 /* ---- Patch-site audit (DIAG builds only) --------------------------------
@@ -405,6 +588,8 @@ int (* umdIoOpen)(PspIoDrvFileArg* arg, char* file, int flags, SceMode mode);
 static int start_at_ms_flag;    /* defined further down (START_AT_MEMORY_STICK) */
 static int umdIoOpenPatched(PspIoDrvFileArg* arg, char* file, int flags, SceMode mode)
 {
+	int blocked, ret;
+
 	/* START_AT_MEMORY_STICK force-hides the UMD Update item: with it enabled,
 	   booting (or resetting the VSH) with a UMD inserted while that item is
 	   present crashes the XMB, so we block its PARAM.SFO unconditionally here
@@ -416,10 +601,17 @@ static int umdIoOpenPatched(PspIoDrvFileArg* arg, char* file, int flags, SceMode
 	   inside isofs's IoOpen hook, and re-opening/parsing the ini off the
 	   memory stick from within the storage driver path is needless work (the
 	   flags are static for the boot) and best avoided in that context. */
-	return (strcmp(file, "/PSP_GAME/SYSDIR/UPDATE/PARAM.SFO") == 0 &&
-	        (set[58] || set[54] || start_at_ms_flag || set[4]))
-	       ? -1
-	       : umdIoOpen(arg, file, flags, mode);
+	blocked = strcmp(file, "/PSP_GAME/SYSDIR/UPDATE/PARAM.SFO") == 0 &&
+		(set[58] || set[54] || start_at_ms_flag || set[4]);
+	xlog("UMD IO enter file=%s flags=%x mode=%x arg=%x next=%x blocked=%d",
+		file, (u32)flags, (u32)mode, (u32)arg, (u32)umdIoOpen, blocked);
+	if (blocked) {
+		xlog("UMD IO blocked update PARAM.SFO -> -1");
+		return -1;
+	}
+	ret = umdIoOpen(arg, file, flags, mode);
+	xlog("UMD IO return file=%s ret=%x", file, (u32)ret);
+	return ret;
 }
 
 /* Once we've force-forwarded one xmbctrl trigger, xmbctrl's items_added
@@ -538,7 +730,9 @@ static volatile int captured_ark_count = 0;
    and importing it made the PRX unloadable there. Nothing is lost: by the time
    the first item is added, EPI's hook is installed and simply readable. We
    wrote `j AddVshItemFilter` into that slot ourselves, so a J pointing anywhere
-   ELSE means another patcher took ownership after us.
+   ELSE means another patcher took ownership after us. Categories Lite is the
+   deliberate exception: its loaded text range is recorded and remains an ARK
+   chain partner rather than triggering the Adrenaline behavior.
 
    A hook that was already present BEFORE our PatchVshMain is not evidence of
    Adrenaline. Categories Lite is required to run first and prologue-hooks this
@@ -547,6 +741,108 @@ static volatile int captured_ark_count = 0;
    disables START_AT's boot-hide on ARK, which is why START_AT_MEMORY_STICK only
    failed there while Categories Lite was enabled. */
 int AddVshItemFilter(void *a0, int topitem, SceVshItem *item);
+
+static u32 addvsh_jump_target(u32 site, u32 instruction)
+{
+	return ((site + 4) & 0xF0000000) |
+	       ((instruction & 0x03FFFFFF) << 2);
+}
+
+static int addvsh_target_is_categories_lite(u32 target)
+{
+	u32 base = categories_lite_text_addr;
+	u32 size = categories_lite_text_size;
+
+	return base && size && target >= base && target - base < size;
+}
+
+/* Categories Lite preserves the two instructions it replaced in a four-word
+   trampoline whose third word jumps back to AddVshItem+8. Find that trampoline
+   by its runtime return target rather than by a CL-version-specific offset.
+   This shows whether CL covered a stock entry or another CFW hook before XMBIH
+   saw the function. */
+static int find_categories_lite_addvsh_stub(u32 real_addvsh, u32 *stub_out,
+	u32 *saved0_out, u32 *saved1_out)
+{
+	u32 base = categories_lite_text_addr;
+	u32 size = categories_lite_text_size;
+	u32 expected = 0x08000000 | (((real_addvsh + 8) & 0x0FFFFFFC) >> 2);
+	u32 found = 0;
+	int matches = 0;
+
+	if (!base || size < 16)
+		return 0;
+
+	for (u32 off = 0; off + 16 <= size; off += 4) {
+		u32 addr = base + off;
+		if (_lw(addr + 8) == expected && _lw(addr + 12) == 0) {
+			found = addr;
+			matches++;
+		}
+	}
+
+	if (matches == 1) {
+		*stub_out = found;
+		*saved0_out = _lw(found);
+		*saved1_out = _lw(found + 4);
+	}
+	return matches;
+}
+
+/* GC Lite can finish loading before XMBIH registers its start-module watcher,
+   leaving the recorded module range empty even though CL owns AddVshItem.
+   Recognize its handler by the relocation-independent entry signature. Known
+   layouts additionally reveal CL's saved prologue; handler recognition itself
+   deliberately does NOT depend on exact offsets, so rebuilding CL cannot turn
+   it into an Adrenaline/CEF owner and select the wrong UMD routing path. */
+static int inspect_categories_lite_hook(u32 real_addvsh, u32 target,
+	u32 *stub_out, u32 *saved0_out, u32 *saved1_out, int *matches_out)
+{
+	/* Both known CL builds place the saved-prologue stub at this stable delta
+	   from AddVshItemPatched (46d0->8084 and 4700->80b4). Deriving the stub by
+	   that delta avoids inventing an ambiguous module base: either old offset
+	   pair validates the same runtime stub, so the previous fallback could log
+	   a base shifted by 0x30 even though the chain itself was correct. */
+	u32 return_jump;
+	int matches;
+
+	*stub_out = 0;
+	*saved0_out = 0;
+	*saved1_out = 0;
+	*matches_out = 0;
+
+	if (addvsh_target_is_categories_lite(target)) {
+		matches = find_categories_lite_addvsh_stub(real_addvsh,
+			stub_out, saved0_out, saved1_out);
+		*matches_out = matches;
+		return 1;
+	}
+
+	/* The first two handler words are relocated at load time; its frame setup
+	   and saved-register sequence are stable in the bundled PRX. */
+	if (_lw(target + 8) != 0x27BDFFD8 ||
+	    _lw(target + 12) != 0xAFB30010 ||
+	    _lw(target + 16) != 0xAFB2000C ||
+	    _lw(target + 20) != 0xAFB00004)
+		return 0;
+
+	return_jump = 0x08000000 |
+		(((real_addvsh + 8) & 0x0FFFFFFC) >> 2);
+	{
+		u32 candidate_stub = target + CL_ADDVSH_STUB_DELTA;
+		if (_lw(candidate_stub + 8) == return_jump &&
+		    _lw(candidate_stub + 12) == 0) {
+			*stub_out = candidate_stub;
+			*saved0_out = _lw(candidate_stub);
+			*saved1_out = _lw(candidate_stub + 4);
+			*matches_out = 1;
+		}
+	}
+
+	/* The signature is sufficient to classify the top-level owner as CL even
+	   when a future rebuild moves the optional saved-prologue trampoline. */
+	return 1;
+}
 
 static void refresh_adrenaline_detection(void)
 {
@@ -557,14 +853,18 @@ static void refresh_adrenaline_detection(void)
 	w0 = _lw(vsh_text_addr + patch[0]);
 	if ((w0 >> 26) != 0x02)          /* not a J: nobody else owns the prologue */
 		return;
-	target = (w0 & 0x03FFFFFF) << 2;
-	if (target != (((u32)AddVshItemFilter) & 0x0FFFFFFF))
-		g_adrenaline = 1;
+	target = addvsh_jump_target(vsh_text_addr + patch[0], w0);
+	if (target == (u32)AddVshItemFilter || addvsh_target_is_categories_lite(target))
+		return;
+	g_adrenaline = 1;
 }
 
 int AddVshItemFilter(void *a0, int topitem, SceVshItem *item)
 {
 	int adjusted_topitem = topitem;
+	/* CL may rewrite this same item in place (msgshare_ms -> gc4/gcv_*), so
+	   remember its original identity before forwarding through the chain. */
+	int was_memory_stick = item && !strcmp(item->text, "msgshare_ms");
 
 	refresh_adrenaline_detection();
 	/* Was this item forwarded by a callsite wrapper (already shifted+hidden)?
@@ -627,6 +927,9 @@ int AddVshItemFilter(void *a0, int topitem, SceVshItem *item)
 	sceKernelDelayThread(15000);
 
 	if (!strcmp(item->text, "msgshare_umd")) {
+		xlog("UMD filter enter a0=%x native=%d adj=%d wrapper=%d adr=%d boot_hide=%d",
+			(u32)a0, topitem, adjusted_topitem, from_wrapper, g_adrenaline,
+			boot_hide_for_ms);
 	}
 
 	/* Items reaching us here either came from xmbctrl forwarding (the
@@ -684,8 +987,18 @@ int AddVshItemFilter(void *a0, int topitem, SceVshItem *item)
 		   landed on -- the native UMD-insert jump consumes it the same way.
 		   Every add funnels through this filter, so this is the one spot
 		   that reliably sees Memory Stick (re)appear in the Game column. */
-		int row = trampoline(a0, adjusted_topitem, item);
+			int row = trampoline(a0, adjusted_topitem, item);
+			if (cl_focus_only_start_at && was_memory_stick && row >= 0 &&
+			    adjusted_topitem == adjust_topitem_for_hidden_categories(5)) {
+				cl_ms_target_row = row;
+				xlog("FOCUS CL Memory Stick captured col=%d row=%d",
+					adjusted_topitem, row);
+			}
+			if (!strcmp(item->text, "msgshare_umd"))
+			xlog("UMD filter real AddVshItem returned row=%d", row);
 		maybe_jump_game_cursor_to_ms(item, adjusted_topitem, row);
+		if (!strcmp(item->text, "msgshare_umd"))
+			xlog("UMD filter exit row=%d", row);
 		return row;
 	}
 	return 0;
@@ -779,14 +1092,50 @@ static volatile int last_usb_state = -1;
 static volatile int ms_boot_row = -1;
 static volatile int wake_park_thread_running = 0;
 /* While nonzero, the disc-focus navigate is redirected to Game>Memory Stick
-   when START_AT_MEMORY_STICK is set: armed for ~45s at boot and ~15s on
-   resume, so the native Video>UMD jump can't steal the park in those
-   windows -- but a disc hot-inserted mid-session still jumps natively. */
+   during the active boot/wake owner window. The nominal deadlines are longer,
+   but each owner clears the window when it exits and a d-pad press clears it
+   immediately, so no unmonitored late redirect remains armed. */
 static volatile u32 ms_park_redirect_until = 0;
 /* Latched once the user deliberately navigates to another column during the
    disc-focus redirect window: after that, later disc re-registrations must NOT
    yank the cursor back to Game (reset when the window is re-armed at boot/wake). */
 static volatile int user_left_game_during_redirect = 0;
+
+/* Central gate for every XMBIH-owned cursor move. Peek (never consume) the
+   controller, latch on the PRESS itself, and keep the latch permanent for this
+   focus session. Waiting to see cursor movement was wrong: a pending snap could
+   win the race before the next movement sample and yank the cursor back. */
+static int cancel_pending_snaps_on_dpad(const char *where)
+{
+	SceCtrlData pad;
+
+	if (snap_cancelled_by_dpad)
+		return 1;
+	if (sceCtrlPeekBufferPositive(&pad, 1) <= 0 ||
+	    !(pad.Buttons & (PSP_CTRL_UP | PSP_CTRL_DOWN |
+		PSP_CTRL_LEFT | PSP_CTRL_RIGHT)))
+		return 0;
+
+	snap_cancelled_by_dpad = 1;
+	start_at_boot_cancelled = 1;
+	boot_user_nav = 1;
+	cl_focus_only_pending = 0;
+	user_left_game_during_redirect = 1;
+	ms_park_redirect_until = 0;
+	disarm_pro_sync_umd_start_at("dpad");
+	xlog("FOCUS dpad CANCEL all pending snaps at %s buttons=%x", where,
+		pad.Buttons);
+	return 1;
+}
+
+static void reset_snap_dpad_cancel_for_wake(void)
+{
+	snap_cancelled_by_dpad = 0;
+	start_at_boot_cancelled = 0;
+	boot_user_nav = 0;
+	user_left_game_during_redirect = 0;
+}
+
 static int wake_park_thread(SceSize args, void *argp);
 /* Boot category focus: with categories hidden left of Game, the stock boot
    slide targets native Game=5 resolved against the compacted layout and
@@ -797,6 +1146,7 @@ static int wake_park_thread(SceSize args, void *argp);
    whenever categories are compacted, regardless of START_AT_MEMORY_STICK
    (stock boots into Game; this just restores that). */
 static volatile int boot_focus_thread_started = 0;
+static volatile int boot_focus_thread_running = 0;
 static int boot_focus_thread(SceSize args, void *argp);
 
 static int path_is_dir(const char *path);
@@ -957,21 +1307,34 @@ static int preferred_umd_location(const char *text)
 static int current_umd_is_video(void)
 {
 	pspUmdInfo info;
+	int medium, info_ret;
 
-	if (sceUmdCheckMedium() <= 0)
+	medium = sceUmdCheckMedium();
+	if (medium <= 0) {
+		xlog("UMD classify: no medium (%d)", medium);
 		return -1;
+	}
 
 	memset(&info, 0, sizeof(info));
 	info.size = sizeof(info);
 
-	if (sceUmdGetDiscInfo(&info) >= 0)
+	info_ret = sceUmdGetDiscInfo(&info);
+	if (info_ret >= 0) {
+		xlog("UMD classify: info ret=%x type=%x video=%d", (u32)info_ret,
+			info.type, (info.type & PSP_UMD_TYPE_VIDEO) != 0);
 		return (info.type & PSP_UMD_TYPE_VIDEO) != 0;
+	}
 
-	if (path_is_dir("disc0:/UMD_VIDEO"))
+	if (path_is_dir("disc0:/UMD_VIDEO")) {
+		xlog("UMD classify: info ret=%x fallback UMD_VIDEO", (u32)info_ret);
 		return 1;
-	if (path_is_dir("disc0:/PSP_GAME"))
+	}
+	if (path_is_dir("disc0:/PSP_GAME")) {
+		xlog("UMD classify: info ret=%x fallback PSP_GAME", (u32)info_ret);
 		return 0;
+	}
 
+	xlog("UMD classify: info ret=%x no layout, default game", (u32)info_ret);
 	return 0;
 }
 
@@ -1075,12 +1438,43 @@ static int TrackColumnIconKeyPatched(void *ctx, int topitem, const char *icon_ke
 	return ret;
 }
 
+#ifdef XMBIH_LOG
+/* Snapshot the two foreground/error discriminators and the cursor-moving
+   workers. LME's Recovery launcher may return through a different teardown
+   path than a normal failed EBOOT, so capture the raw state before deciding
+   whether START_AT is allowed to touch focus. */
+static void xlog_focus_state(const char *tag, u32 event)
+{
+	u32 ctx = scene_ctx;
+	u32 obj = ctx ? *(u32 *)(ctx + 0xA6C) : 0;
+
+	xlog("FOCUS %s event=%x ctx=%x fg14c=%x e2c=%x e74=%x e78=%x",
+		tag, event, ctx, ctx ? *(u32 *)(ctx + 0x14C) : 0,
+		ctx ? *(u32 *)(ctx + 0xE2C) : 0,
+		ctx ? *(unsigned char *)(ctx + 0xE74) : 0,
+		ctx ? *(u32 *)(ctx + 0xE78) : 0);
+	xlog("FOCUS %s obj=%x col=%d msrow=%d wake=%d bootsettle=%d cancel=%d",
+		tag, obj, obj ? *(int *)(obj + 0x338) : -1, ms_boot_row,
+		wake_park_thread_running, boot_settling, start_at_boot_cancelled);
+}
+#else
+#define xlog_focus_state(tag, event) do { } while (0)
+#endif
+
 static int power_callback(int unknown, int powerInfo, void *arg)
 {
 	(void)arg;
+	xlog("FOCUS power callback unknown=%x info=%x arg=%x", (u32)unknown,
+		(u32)powerInfo, (u32)arg);
+	xlog_focus_state("power-in", (u32)powerInfo);
 	sceKernelDelayThread(15000);   /* race mitigation */
+	xlog_focus_state("power-post-delay", (u32)powerInfo);
 
 	if (powerInfo & (PSP_POWER_CB_RESUMING | PSP_POWER_CB_RESUME_COMPLETE)) {
+		/* The PRO synchronous helper is cold-boot-only. Wake has its own
+		   identity-based park worker; retaining the boot flag lets later UMD
+		   artwork callbacks misfire START_AT again. */
+		disarm_pro_sync_umd_start_at("resume");
 		/* Do NOT reset_game_umd_seen() on resume. A sleep/wake keeps the
 		   existing UMD entry in its column (the disc never changed), but vshmain
 		   re-walks the add path on resume. Clearing the seen-mask let those
@@ -1106,24 +1500,34 @@ static int power_callback(int unknown, int powerInfo, void *arg)
 	   while an overlay is up; a normal wake parks as usual. NOTE: ARK CFW's own
 	   custom menus (e.g. its Update menu) are NOT vshmain overlays and don't
 	   clear this bit, so they're not covered here. */
+	if (powerInfo & PSP_POWER_CB_RESUME_COMPLETE) {
+		xlog("FOCUS wake gate start_ms=%d running=%d foreground=%d",
+			start_at_ms_flag, wake_park_thread_running,
+			!(scene_ctx && !(*(u32 *)((char *)scene_ctx + 0x14C) & 1)));
+	}
+#ifdef XMBIH_LOG
+	if ((powerInfo & PSP_POWER_CB_RESUME_COMPLETE) &&
+	    !(!recovery_return_guard && start_at_ms_flag && !wake_park_thread_running &&
+	      !(scene_ctx && !(*(u32 *)((char *)scene_ctx + 0x14C) & 1))))
+		xlog("FOCUS wake worker skipped");
+#endif
 	if (powerInfo & PSP_POWER_CB_RESUME_COMPLETE)
-	if ((powerInfo & PSP_POWER_CB_RESUME_COMPLETE) && start_at_ms_flag &&
+	if ((powerInfo & PSP_POWER_CB_RESUME_COMPLETE) && !recovery_return_guard &&
+	    start_at_ms_flag &&
 	    !wake_park_thread_running &&
 	    !(scene_ctx && !(*(u32 *)((char *)scene_ctx + 0x14C) & 1))) {
 		SceUID tid = xmbih_create_thread("xmbih_wakepark",
 			wake_park_thread, 0x18, 0x1000);
-		/* A resume is a fresh entry into the XMB: clear the boot-scoped
-		   takeover latch so the wake park (and post-wake MS reinserts) behave
-		   normally even if the user drove the cursor during boot. The wake
-		   park has its own d-pad stand-down. */
-		start_at_boot_cancelled = 0;
+		xlog("FOCUS wake worker create -> %x", (u32)tid);
+		/* A resume is a fresh entry into the XMB. Re-arm once here; the first
+		   physical direction press on wake latches cancellation again. */
+		reset_snap_dpad_cancel_for_wake();
 		/* Same disc-present gate as the boot window: only a disc that is
 		   in the drive AT WAKE has its re-registrations redirected; a
 		   disc inserted after a disc-less wake jumps natively. */
 		if (sceUmdCheckMedium() > 0) {
 			ms_park_redirect_until =
 				sceKernelGetSystemTimeLow() + 15000000;
-			user_left_game_during_redirect = 0;
 		}
 		if (tid >= 0) {
 			wake_park_thread_running = 1;
@@ -1136,8 +1540,8 @@ static int power_callback(int unknown, int powerInfo, void *arg)
 
 static int umd_callback(int unknown, int event, void *arg)
 {
-	(void)unknown;
-	(void)arg;
+	xlog("UMD callback unknown=%x event=%x arg=%x medium=%d",
+		(u32)unknown, (u32)event, (u32)arg, sceUmdCheckMedium());
 
 	if (event & (PSP_UMD_NOT_PRESENT | PSP_UMD_CHANGED)) {
 		reset_leading_umd_seen();
@@ -1215,21 +1619,31 @@ static int power_callback_thread(SceSize args, void *argp)
 	(void)argp;
 
 	power_callback_uid = sceKernelCreateCallback("xmbih_power", power_callback, NULL);
+	xlog("callback create power -> %x", (u32)power_callback_uid);
 	if (power_callback_uid < 0) {
 		return 0;
 	}
 
 	slot = scePowerRegisterCallback(-1, power_callback_uid);
+	xlog("callback register power -> %x", (u32)slot);
 	if (slot < 0)
 		return 0;
 
 	umd_callback_uid = sceKernelCreateCallback("xmbih_umd", umd_callback, NULL);
-	if (umd_callback_uid >= 0)
-		sceUmdRegisterUMDCallBack(umd_callback_uid);
+	xlog("callback create UMD -> %x", (u32)umd_callback_uid);
+	if (umd_callback_uid >= 0) {
+		int ret = sceUmdRegisterUMDCallBack(umd_callback_uid);
+		xlog("callback register UMD -> %x", (u32)ret);
+		(void)ret;
+	}
 
 	ms_callback_uid = sceKernelCreateCallback("xmbih_ms", ms_callback, NULL);
-	if (ms_callback_uid >= 0)
-		MScmRegisterMSInsertEjectCallback(ms_callback_uid);
+	xlog("callback create MS -> %x", (u32)ms_callback_uid);
+	if (ms_callback_uid >= 0) {
+		int ret = MScmRegisterMSInsertEjectCallback(ms_callback_uid);
+		xlog("callback register MS -> %x", (u32)ret);
+		(void)ret;
+	}
 
 	while (1)
 		sceKernelSleepThreadCB();
@@ -1298,12 +1712,23 @@ static int boot_umd_readd_thread(SceSize args, void *argp)
 
 	sceKernelDelayThread(500000);
 
+	xlog("UMD defer worker ready captured=%d a0=%x top=%d already=%d",
+		boot_umd_defer_captured, (u32)boot_umd_a0, boot_umd_topitem,
+		boot_umd_already_present());
 	boot_umd_defer_active = 0;
 	if (boot_umd_defer_captured && boot_umd_a0) {
 		if (boot_umd_already_present()) {
+			xlog("UMD defer replay skipped: already present");
 		} else {
 			mark_boot_umd_replay_seen(boot_umd_topitem);
-			AddVshItem((void *)boot_umd_a0, boot_umd_topitem, &captured_umd);
+			xlog("UMD defer replay calling AddVshItem a0=%x top=%d next=%x",
+				(u32)boot_umd_a0, boot_umd_topitem, (u32)AddVshItem);
+			{
+				int ret = AddVshItem((void *)boot_umd_a0, boot_umd_topitem,
+					&captured_umd);
+				xlog("UMD defer replay returned %d", ret);
+				(void)ret;
+			}
 		}
 	}
 
@@ -1324,11 +1749,14 @@ static int maybe_defer_boot_umd_add(void *a0, int topitem, SceVshItem *item)
 	boot_umd_a0 = a0;
 	boot_umd_topitem = topitem;
 	boot_umd_defer_captured = 1;
+	xlog("UMD defer captured a0=%x top=%d text=%s", (u32)a0, topitem,
+		item->text);
 
 	if (!boot_umd_defer_thread_started) {
 		boot_umd_defer_thread_started = 1;
 		tid = xmbih_create_thread("xmbih_boot_umd",
 			boot_umd_readd_thread, 0x18, 0x1000);
+		xlog("UMD defer worker create -> %x", (u32)tid);
 		if (tid >= 0)
 			sceKernelStartThread(tid, 0, NULL);
 	}
@@ -1372,6 +1800,8 @@ static void maybe_disable_start_at_ms_for_movie_boot(SceVshItem *item, int locat
 	   target break whenever a disc is inserted. */
 }
 
+static int xmb_interactive(void);
+
 static void refresh_current_game_top_after_replay(void)
 {
 	u32 obj = 0;
@@ -1389,10 +1819,12 @@ static void refresh_current_game_top_after_replay(void)
 	/* Don't run the select if we're returning from a crashed game (ctx+0xE74
 	   set, error dialog up) -- it would resume the XMB behind the dialog.
 	   Same guard as xmb_interactive(), inlined (defined later). */
-	if (*(unsigned char *)((char *)scene_ctx + 0xE74)) {
+	if (!xmb_interactive()) {
+		xlog_focus_state("refresh-select-blocked", 0);
 		return;
 	}
 
+	xlog_focus_state("refresh-select-call", 0);
 	UmdGameSelectShiftPatched((void *)scene_ctx, 5);
 }
 
@@ -1422,13 +1854,82 @@ static void set_f12(u32 bits)
    when NOT returning from a game. */
 static int xmb_interactive(void)
 {
-	if (!scene_ctx)
+	if (recovery_return_guard) {
+		xlog("FOCUS interactive blocked: Recovery return guard");
 		return 0;
+	}
+	if (!scene_ctx) {
+		xlog("FOCUS interactive blocked: no scene");
+		return 0;
+	}
 
 	if (*(unsigned char *)((char *)scene_ctx + 0xE74)) {
+		xlog_focus_state("interactive-blocked-e74", 0);
 		return 0;
 	}
 	return 1;
+}
+
+/* The Game column index becomes visible before vshmain has necessarily
+   finished its initial media/item build. Re-adding boot-hidden items or
+   queuing navigation in that gap races the UMD add/select path; diagnostic
+   filesystem traffic happened to stretch the gap enough to hide the crash.
+   Treat the scene as boot-ready only after it is populated and the launch/media
+   build byte has remained clear for a short debounce window. */
+static int wait_for_xmb_boot_build_ready(int poll_dpad)
+{
+	int i, stable = 0;
+
+	for (i = 0; i < 400; i++) {       /* ~10s cap, 250ms stable required */
+		u32 obj = scene_ctx ? *(u32 *)(scene_ctx + 0xA6C) : 0;
+		if (poll_dpad)
+			cancel_pending_snaps_on_dpad("build-ready-wait");
+
+		if (obj && *(int *)(obj + 0x334) > 0 && xmb_interactive()) {
+			if (++stable >= 10)
+				return 1;
+		} else {
+			stable = 0;
+		}
+		sceKernelDelayThread(25000);
+	}
+
+	return 0;
+}
+
+/* PRO can clear the general scene-build byte before its inserted-UMD path has
+   committed the disc row. With CL chained, touching the Game list in that gap
+   is the remaining crash. The UMD wrappers timestamp their own returns, so the
+   focus worker can wait for a quiet interval without inspecting a half-built
+   list. A bounded timeout still permits damaged/unusual discs to boot. */
+static void wait_for_inserted_umd_row_settle(void)
+{
+	int i;
+
+	if (!cl_focus_only_start_at || sceUmdCheckMedium() <= 0)
+		return;
+	for (i = 0; i < 200; i++) {             /* 10s cap, 1.5s quiet required */
+		if (cancel_pending_snaps_on_dpad("umd-quiet-wait"))
+			return;
+		if (boot_umd_activity_seen &&
+		    (int)(sceKernelGetSystemTimeLow() - boot_umd_activity_at) >= 1500000)
+			return;
+		sceKernelDelayThread(50000);
+	}
+}
+
+static int boot_start_at_target_row(int game_disp)
+{
+	int row = FindMediaRowFunc ?
+		FindMediaRowFunc((void *)scene_ctx, game_disp, MS_MEDIA_GROUP) : -1;
+
+	if (row < 0 && cl_focus_only_start_at)
+		row = cl_ms_target_row;
+	if (row < 0)
+		row = ms_boot_row;
+	if (row >= 0 && cl_focus_only_start_at)
+		ms_boot_row = row;
+	return row;
 }
 
 /* When set, scroll_game_col_to_row moves row-by-row via the native single-step
@@ -1448,6 +1949,10 @@ static void scroll_game_col_to_row(int dispcol, int row)
 {
 	u32 obj, arr, list;
 	int cur, i;
+	if (cancel_pending_snaps_on_dpad("scroll-enter"))
+		return;
+	xlog("FOCUS scroll enter col=%d target=%d", dispcol, row);
+	xlog_focus_state("scroll-enter", (u32)row);
 
 	/* Race mitigation: this walks and pokes the live per-column list via paf.
 	   If it runs while vshmain is rebuilding that list (e.g. entering Bluetooth
@@ -1455,12 +1960,16 @@ static void scroll_game_col_to_row(int dispcol, int row)
 	   Small yields here let the rebuild settle first -- confirmed on hardware
 	   (the crash only reproduces without them). */
 	sceKernelDelayThread(15000);
+	if (cancel_pending_snaps_on_dpad("scroll-delay-1"))
+		return;
 	if (row < 0 || row > 31)
 		return;
 	if (!scene_ctx || !ListSetRowFunc || !TopcatPositionFunc)
 		return;
-	if (!xmb_interactive())
+	if (!xmb_interactive()) {
+		xlog("FOCUS scroll blocked: not interactive");
 		return;          /* dialog up / XMB suspended: don't touch it */
+	}
 
 	obj = *(u32 *)(scene_ctx + 0xA6C);
 	if (!obj)
@@ -1472,9 +1981,14 @@ static void scroll_game_col_to_row(int dispcol, int row)
 	if (!list)
 		return;
 	sceKernelDelayThread(15000);   /* race mitigation (see top of function) */
+	if (cancel_pending_snaps_on_dpad("scroll-delay-2"))
+		return;
 
 	cur = TopcatPositionFunc((void *)obj, dispcol);
+	xlog("FOCUS scroll resolved col=%d cur=%d target=%d", dispcol, cur, row);
 	sceKernelDelayThread(15000);   /* race mitigation (see top of function) */
+	if (cancel_pending_snaps_on_dpad("scroll-delay-3"))
+		return;
 	if (cur == row)
 		return;          /* already parked; keep re-checks free */
 	/* Mark the move as OURS so the boot takeover watch doesn't read it as the
@@ -1488,17 +2002,22 @@ static void scroll_game_col_to_row(int dispcol, int row)
 		   dpad-walk feel. Adjacent moves keep the native single-step
 		   animation. The step loops below double as verification and
 		   fallback: if the snap landed, they no-op. */
-		if (!scroll_step_only && paf_list_setrow_addr &&
+		if (!cancel_pending_snaps_on_dpad("scroll-snap") &&
+		    !scroll_step_only && paf_list_setrow_addr &&
 		    (cur - row < -1 || cur - row > 1))
 			((void (*)(void *, int))paf_list_setrow_addr)(
 				(void *)list, row);
 		for (i = 0; i < 24; i++) {
+			if (cancel_pending_snaps_on_dpad("scroll-forward"))
+				break;
 			if (TopcatPositionFunc((void *)obj, dispcol) >= row)
 				break;
 			set_f12(0x43480000);   /* 200.0f, native scroll speed */
 			((int (*)(void *, int))list_scroll_fwd_addr)((void *)list, 0);
 		}
 		for (i = 0; i < 24; i++) {
+			if (cancel_pending_snaps_on_dpad("scroll-back"))
+				break;
 			if (TopcatPositionFunc((void *)obj, dispcol) <= row)
 				break;
 			set_f12(0x43480000);
@@ -1509,6 +2028,8 @@ static void scroll_game_col_to_row(int dispcol, int row)
 	if (prog_cursor_move_busy > 0)
 		prog_cursor_move_busy--;
 	note_programmatic_cursor_move();
+	if (snap_cancelled_by_dpad)
+		return;
 
 	if (*(int *)(obj + 0x338) == dispcol &&
 	    ListFocusCheckFunc && ListFocusCheckFunc()) {
@@ -1620,15 +2141,22 @@ static int find_ms_row_by_walk(int col, int count)
    before Memory Stick instead. */
 static void maybe_jump_game_cursor_to_ms(SceVshItem *item, int topitem, int row)
 {
-	if (!start_at_ms_flag || boot_hide_for_ms)
+	if (recovery_return_guard || !start_at_ms_flag || boot_hide_for_ms ||
+	    cl_focus_only_pending ||
+	    cancel_pending_snaps_on_dpad("ms-readd-enter"))
 		return;
 	if (strcmp(item->text, "msgshare_ms"))
 		return;
+	xlog("FOCUS ms-readd enter col=%d added_row=%d", topitem, row);
+	xlog_focus_state("ms-readd-enter", (u32)row);
 	sceKernelDelayThread(15000);   /* race mitigation: let the re-add settle */
+	if (cancel_pending_snaps_on_dpad("ms-readd-delay"))
+		return;
 
 	/* A genuine MS (re)insert landing in GAME's displayed column: park on
 	   the boot-sampled Memory Stick row (see ms_boot_row above). */
 	if (topitem != adjust_topitem_for_hidden_categories(5)) {
+		xlog("FOCUS ms-readd skip: non-game col=%d", topitem);
 		return;
 	}
 
@@ -1639,6 +2167,7 @@ static void maybe_jump_game_cursor_to_ms(SceVshItem *item, int topitem, int row)
 	   so stand down while it runs. maybe_jump still handles physical MS
 	   reinserts when the worker isn't active. */
 	if (wake_park_thread_running) {
+		xlog("FOCUS ms-readd skip: wake worker owns park");
 		return;
 	}
 
@@ -1647,6 +2176,7 @@ static void maybe_jump_game_cursor_to_ms(SceVshItem *item, int topitem, int row)
 	   don't yank the cursor (or fight the user's navigation) back to MS.
 	   maybe_jump resumes afterward for post-boot physical MS reinserts. */
 	if (boot_settling) {
+		xlog("FOCUS ms-readd skip: boot worker owns park");
 		return;
 	}
 
@@ -1656,6 +2186,7 @@ static void maybe_jump_game_cursor_to_ms(SceVshItem *item, int topitem, int row)
 	   parking for that fresh entry into the XMB (and for physical reinserts
 	   after it). */
 	if (start_at_boot_cancelled) {
+		xlog("FOCUS ms-readd skip: boot cancelled");
 		return;
 	}
 
@@ -1665,6 +2196,7 @@ static void maybe_jump_game_cursor_to_ms(SceVshItem *item, int topitem, int row)
 	   clear = something is up -- leave the cursor put. (Boot is unaffected:
 	   boot_hide_for_ms is still set then and returned above.) */
 	if (scene_ctx && !(*(u32 *)((char *)scene_ctx + 0x14C) & 1)) {
+		xlog_focus_state("ms-readd-blocked-overlay", 0);
 		return;
 	}
 
@@ -1677,6 +2209,7 @@ static void maybe_jump_game_cursor_to_ms(SceVshItem *item, int topitem, int row)
 		if (msr < 0)
 			msr = ms_boot_row;
 		if (msr >= 0) {
+			xlog("FOCUS ms-readd scroll col=%d target=%d", topitem, msr);
 			scroll_game_col_to_row(topitem, msr);
 		}
 	}
@@ -1689,8 +2222,8 @@ static void maybe_jump_game_cursor_to_ms(SceVshItem *item, int topitem, int row)
    before the icon renders); re-checks bracket the media re-add window
    (~1.6s) and the visible load-in, correcting any shift they caused. A
    re-park only fires when the cursor is off-target, so an untouched cursor
-   costs nothing; note the trade-off: navigating inside Game within ~4.5s
-   of wake gets pulled back to Memory Stick -- consistent with parking. */
+   costs nothing. Any d-pad press permanently cancels the remaining wake
+   window before another correction can run. */
 static int wake_park_thread(SceSize args, void *argp)
 {
 	int dispcol, tick, wake_on_resume, prev_count, settle, ms_stable = 0;
@@ -1700,6 +2233,7 @@ static int wake_park_thread(SceSize args, void *argp)
 	wake_on_resume = -1;   /* probe once at tick 0, then cache */
 	prev_count = -1;       /* wait for the column to stop shifting before acting */
 	settle = 0;            /* consecutive ticks with an unchanged cell count */
+	xlog_focus_state("wake-worker-start", 0);
 
 
 	/* Poll HARD and fast (~30Hz for ~6s) so the down-snap lands within a
@@ -1713,6 +2247,8 @@ static int wake_park_thread(SceSize args, void *argp)
 		int cur, count;
 
 		sceKernelDelayThread(30000);
+		if (cancel_pending_snaps_on_dpad("wake-worker"))
+			break;
 		if (ms_boot_row < 0 || !scene_ctx || !TopcatPositionFunc)
 			break;
 		obj = *(u32 *)(scene_ctx + 0xA6C);
@@ -1743,6 +2279,7 @@ static int wake_park_thread(SceSize args, void *argp)
 			   spawn gate couldn't see yet): stand down so we never scroll off
 			   it and strand a ghost. Bit0 set = bare XMB, clear = overlay. */
 			if (!(*(u32 *)((char *)scene_ctx + 0x14C) & 1)) {
+				xlog_focus_state("wake-worker-blocked-overlay", (u32)tick);
 				break;
 			}
 
@@ -1761,14 +2298,8 @@ static int wake_park_thread(SceSize args, void *argp)
 			   would yank them back for the rest of the ~6s window. On a Go wake
 			   there's no disc-focus redirect and this is the only poller, so a
 			   direct read is safe. */
-			{
-				SceCtrlData wpad;
-				if (sceCtrlPeekBufferPositive(&wpad, 1) > 0 &&
-				    (wpad.Buttons & (PSP_CTRL_UP | PSP_CTRL_DOWN |
-					PSP_CTRL_LEFT | PSP_CTRL_RIGHT))) {
-					break;
-				}
-			}
+			if (cancel_pending_snaps_on_dpad("wake-worker-park"))
+				break;
 
 			/* Aim at Memory Stick's row (live group-7 lookup, else the
 			   boot-sampled row). Only act once that row actually EXISTS in the
@@ -1861,7 +2392,13 @@ static int wake_park_thread(SceSize args, void *argp)
 			if (!on_game) {
 				if (target >= 0 && !game_row_is_resume(dispcol, target) &&
 				    NavigateTopMenuFunc && xmb_interactive()) {
+					xlog("FOCUS wake background park col=%d target=%d tick=%d",
+						dispcol, target, tick);
 					scroll_game_col_to_row(dispcol, target);
+					if (cancel_pending_snaps_on_dpad("wake-background-navigate"))
+						break;
+					xlog("FOCUS wake navigate Game col=%d target=%d tick=%d",
+						dispcol, target, tick);
 					NavigateTopMenuFunc((void *)scene_ctx, dispcol, target);
 				}
 				continue;
@@ -1901,18 +2438,30 @@ static int wake_park_thread(SceSize args, void *argp)
 				u32 o = *(u32 *)(scene_ctx + 0xA6C);
 				int w;
 				if (o && NavigateTopMenuFunc && xmb_interactive()) {
+					if (cancel_pending_snaps_on_dpad("wake-resume-leave"))
+						break;
+					xlog("FOCUS wake resume-bounce leave=%d return=%d row=%d tick=%d",
+						other, dispcol, r, tick);
 					NavigateTopMenuFunc((void *)scene_ctx, other, 0);
 					for (w = 0; w < 80; w++) {   /* until we've left Game */
 						sceKernelDelayThread(10000);
+						if (cancel_pending_snaps_on_dpad("wake-resume-left-wait"))
+							break;
 						if (*(int *)(o + 0x338) != dispcol)
 							break;
 					}
+					if (snap_cancelled_by_dpad)
+						break;
 					NavigateTopMenuFunc((void *)scene_ctx, dispcol, r);
 					for (w = 0; w < 80; w++) {   /* until we're back on Game */
 						sceKernelDelayThread(10000);
+						if (cancel_pending_snaps_on_dpad("wake-resume-return-wait"))
+							break;
 						if (*(int *)(o + 0x338) == dispcol)
 							break;
 					}
+					if (snap_cancelled_by_dpad)
+						break;
 					sceKernelDelayThread(120000);   /* let the carousel render */
 				}
 				wake_on_resume = 0;
@@ -1928,12 +2477,16 @@ static int wake_park_thread(SceSize args, void *argp)
 			   row appears -- no Resume Game detour. */
 			if (target >= 0 && cur != target &&
 			    !game_row_is_resume(dispcol, target)) {
+				xlog("FOCUS wake foreground scroll col=%d cur=%d target=%d tick=%d",
+					dispcol, cur, target, tick);
 				scroll_game_col_to_row(dispcol, target);
 			}
 		}
 	}
 
 	wake_park_thread_running = 0;
+	ms_park_redirect_until = 0;
+	xlog_focus_state("wake-worker-end", (u32)tick);
 	return 0;
 }
 
@@ -1976,13 +2529,10 @@ static int disc_focus_settle_thread(SceSize args, void *argp)
 		   deliberately moving off the disc), so stop re-snapping to the UMD row
 		   for the rest of the ~1.8s window -- otherwise they can't navigate off
 		   Game>UMD for a couple seconds after it appears. */
-		{
-			SceCtrlData pad;
-			if (sceCtrlPeekBufferPositive(&pad, 1) > 0 &&
-			    (pad.Buttons & (PSP_CTRL_UP | PSP_CTRL_DOWN |
-				PSP_CTRL_LEFT | PSP_CTRL_RIGHT)))
-				break;
-		}
+		if (snap_cancelled_by_dpad ||
+		    ((!boot_focus_thread_running && !wake_park_thread_running) &&
+		     cancel_pending_snaps_on_dpad("disc-settle")))
+			break;
 		col = disc_settle_col;
 		if (!scene_ctx || col < 0 || !FindMediaRowFunc || !TopcatPositionFunc)
 			continue;
@@ -2002,6 +2552,9 @@ static int disc_focus_settle_thread(SceSize args, void *argp)
 
 static void arm_disc_focus_settle(int col)
 {
+	if (!XMBIH_BOOT_ASYNC_ALLOWED ||
+	    cancel_pending_snaps_on_dpad("disc-settle-arm"))
+		return;
 	disc_settle_col = col;
 	disc_settle_until = sceKernelGetSystemTimeLow() + 1800000;
 	if (!disc_settle_running) {
@@ -2014,12 +2567,157 @@ static void arm_disc_focus_settle(int col)
 	}
 }
 
+/* Move the already-built PRO Game list by one native d-pad step. Asset callbacks
+   may call it on vshmain's thread; boots whose cached UMD assets skip those
+   callbacks call it from the focus worker only after the UMD quiet interval.
+   Do not settle/focus the list here: that can recurse into asset rendering. */
+static int pro_sync_umd_row_step(void *ctx, int game_disp, int target)
+{
+	u32 obj, arr, list;
+	int cur, after;
+
+	if (pro_sync_umd_row_busy || target < 0 || target > 31 ||
+	    !ctx || !TopcatPositionFunc ||
+	    !list_scroll_fwd_addr || !list_scroll_back_addr ||
+	    !xmb_interactive() ||
+	    cancel_pending_snaps_on_dpad("pro-row-enter"))
+		return 0;
+	obj = *(u32 *)((u32)ctx + 0xA6C);
+	if (!obj || *(int *)(obj + 0x338) != game_disp)
+		return 0;
+	arr = *(u32 *)(obj + 0x360);
+	if (!arr)
+		return 0;
+	list = *(u32 *)(arr + game_disp * 4);
+	if (!list)
+		return 0;
+	cur = TopcatPositionFunc((void *)obj, game_disp);
+	if (cur < 0 || cur == target)
+		return cur == target;
+
+	pro_sync_umd_row_busy = 1;
+	prog_cursor_move_busy++;
+	note_programmatic_cursor_move();
+	xlog("UMD PRO sync row step col=%d current=%d target=%d dir=%s",
+		game_disp, cur, target, cur < target ? "forward" : "back");
+	if (cancel_pending_snaps_on_dpad("pro-row-step")) {
+		if (prog_cursor_move_busy > 0)
+			prog_cursor_move_busy--;
+		pro_sync_umd_row_busy = 0;
+		return 0;
+	}
+	set_f12(0x43480000);               /* 200.0f: native d-pad speed */
+	if (cur < target)
+		((int (*)(void *, int))list_scroll_fwd_addr)((void *)list, 0);
+	else
+		((int (*)(void *, int))list_scroll_back_addr)((void *)list, 0);
+	after = TopcatPositionFunc((void *)obj, game_disp);
+	xlog("UMD PRO sync row step returned current=%d target=%d", after,
+		target);
+	if (prog_cursor_move_busy > 0)
+		prog_cursor_move_busy--;
+	note_programmatic_cursor_move();
+	pro_sync_umd_row_busy = 0;
+	if (after == target)
+		boot_ms_established = 1;
+	if (after == target && !boot_focus_thread_running)
+		disarm_pro_sync_umd_start_at("asset-row-complete");
+	return after == target;
+}
+
+/* PRO+CL START_AT is split across two safe contexts. The UMD asset callbacks
+   perform the vertical row step on vshmain's own thread. The delayed boot-focus
+   worker only reasserts the Game column after the media transaction has gone
+   quiet; it never mutates this list directly. */
+static int try_pro_sync_umd_start_at(void *ctx, const char *source)
+{
+	int game_disp, group_row, msr;
+
+	if (!pro_sync_umd_start_at || start_at_boot_cancelled ||
+	    cancel_pending_snaps_on_dpad("pro-sync") ||
+	    !ctx || !NavigateTopMenuFunc)
+		return 0;
+	if (pro_sync_umd_nav_done) {
+		static int last_col = -99, last_row = -99;
+		u32 obj = ctx ? *(u32 *)((u32)ctx + 0xA6C) : 0;
+		int col = obj ? *(int *)(obj + 0x338) : -1;
+		int cur = (obj && TopcatPositionFunc) ?
+			TopcatPositionFunc((void *)obj,
+				adjust_topitem_for_hidden_categories(5)) : -1;
+		if (col != last_col || cur != last_row) {
+			xlog("UMD PRO sync observed source=%s col=%d current_game_row=%d target=%d",
+				source, col, cur, ms_boot_row);
+			last_col = col;
+			last_row = cur;
+		}
+		if (!pro_sync_umd_row_busy && col ==
+		    adjust_topitem_for_hidden_categories(5) && cur != ms_boot_row)
+			pro_sync_umd_row_step(ctx,
+				adjust_topitem_for_hidden_categories(5), ms_boot_row);
+		else if (col == adjust_topitem_for_hidden_categories(5) &&
+			 cur == ms_boot_row && !boot_focus_thread_running)
+			disarm_pro_sync_umd_start_at("asset-already-complete");
+		return 1;
+	}
+	if (!xmb_interactive()) {
+		xlog("UMD PRO sync source=%s waiting for interactive XMB", source);
+		return 0;
+	}
+
+	game_disp = adjust_topitem_for_hidden_categories(5);
+	group_row = FindMediaRowFunc ?
+		FindMediaRowFunc(ctx, game_disp, MS_MEDIA_GROUP) : -1;
+	msr = group_row;
+	if (msr < 0)
+		msr = cl_ms_target_row;
+	if (msr < 0)
+		msr = ms_boot_row;
+	xlog("UMD PRO sync target source=%s game_col=%d group7=%d cl_row=%d ms_boot=%d chosen=%d",
+		source, game_disp, group_row, cl_ms_target_row, ms_boot_row, msr);
+	if (msr < 0)
+		return 0;
+
+	ms_boot_row = msr;
+	pro_sync_umd_nav_done = 1;
+	if (cancel_pending_snaps_on_dpad("pro-sync-navigate"))
+		return 0;
+	xlog("UMD PRO sync navigate calling source=%s ctx=%x col=%d row=%d fn=%x",
+		source, (u32)ctx, game_disp, msr, (u32)NavigateTopMenuFunc);
+	note_programmatic_cursor_move();
+	NavigateTopMenuFunc(ctx, game_disp, msr);
+	xlog("UMD PRO sync navigate returned source=%s", source);
+	note_programmatic_cursor_move();
+	cl_focus_only_pending = 0;
+	return 1;
+}
+
 static void NavigateTopMenuAdjusted(void *ctx, int topitem, int row)
 {
 	int adj = adjust_topitem_for_hidden_categories(topitem);
 	int game_disp = adjust_topitem_for_hidden_categories(5);
 	int live = xmb_interactive();
+	int pending_start_at_snap = start_at_ms_flag &&
+		(pro_sync_umd_start_at ||
+		 (int)(ms_park_redirect_until - sceKernelGetSystemTimeLow()) > 0);
+	int dpad_cancelled = cancel_pending_snaps_on_dpad("umd-navigate-enter");
 
+	xlog("UMD nav enter ctx=%x native_col=%d adj=%d row=%d live=%d start_ms=%d pro_sync=%d cl_row=%d ms_boot=%d cancelled=%d",
+		(u32)ctx, topitem, adj, row, live, start_at_ms_flag,
+		pro_sync_umd_start_at, cl_ms_target_row, ms_boot_row,
+		start_at_boot_cancelled);
+
+	/* If this native UMD navigate fires, it is an ideal synchronous trigger.
+	   Some PRO boots skip it, so DiscAssetNeededWrap below is the guaranteed
+	   fallback after the media build. */
+	if (try_pro_sync_umd_start_at(ctx, "navigate"))
+		return;
+	/* This callsite is the late boot/disc snap. If START_AT owned it and the
+	   user pressed a direction first, suppress it outright; forwarding it would
+	   merely replace our cancelled snap with the firmware's pending snap. */
+	if (dpad_cancelled && pending_start_at_snap) {
+		xlog("UMD nav suppressed: dpad cancelled pending START_AT snap");
+		return;
+	}
 
 	/* Our START_AT redirect and the async settle only make sense when the
 	   XMB is the interactive foreground. If a dialog is up (bad-EBOOT
@@ -2038,15 +2736,16 @@ static void NavigateTopMenuAdjusted(void *ctx, int topitem, int row)
 		   several seconds apart) must NOT yank them back off the column they
 		   chose (fixes: Right into PSN snapping back to Game seconds later).
 		   Until the user leaves, keep redirecting the disc focus to MS. */
-		SceCtrlData pad;
-		if ((sceCtrlPeekBufferPositive(&pad, 1) > 0) &&
-		    (pad.Buttons & (PSP_CTRL_LEFT | PSP_CTRL_RIGHT |
-			PSP_CTRL_UP | PSP_CTRL_DOWN)))
+		if (cancel_pending_snaps_on_dpad("umd-redirect"))
 			user_left_game_during_redirect = 1;
 		if (!user_left_game_during_redirect) {
+			xlog("UMD nav redirect -> Game col=%d row=%d", game_disp,
+				ms_boot_row >= 0 ? ms_boot_row : 0);
 			note_programmatic_cursor_move();
 			NavigateTopMenuFunc(ctx, game_disp,
 				ms_boot_row >= 0 ? ms_boot_row : 0);
+			xlog("UMD nav redirect returned");
+			note_boot_umd_activity();
 			note_programmatic_cursor_move();
 			return;
 		}
@@ -2076,71 +2775,26 @@ static void NavigateTopMenuAdjusted(void *ctx, int topitem, int row)
 	/* Native/boot-slide navigates route through here too: mark them so the
 	   boot takeover watch doesn't credit their cursor movement to a d-pad
 	   direction the user happens to be holding as they fire. */
+	if (pending_start_at_snap &&
+	    cancel_pending_snaps_on_dpad("umd-navigate-call")) {
+		xlog("UMD nav suppressed at call: dpad cancelled pending START_AT snap");
+		return;
+	}
 	note_programmatic_cursor_move();
+	xlog("UMD nav calling native ctx=%x col=%d row=%d fn=%x", (u32)ctx,
+		adj, row, (u32)NavigateTopMenuFunc);
 	NavigateTopMenuFunc(ctx, adj, row);
+	xlog("UMD nav native returned");
+	note_boot_umd_activity();
 	note_programmatic_cursor_move();
 }
 
-/* Cursor snapshot for the boot takeover watch below (column + row within it). */
-static int boot_watch_col = -1;
-static int boot_watch_row = -1;
-static u32 boot_watch_press = 0;
-
-/* Poll the pad and the cursor once, and latch start_at_boot_cancelled the
-   moment the user's own navigation has visibly taken effect.
-
-   A press ALONE is not takeover: presses land while the XMB is still coming up
-   and get swallowed, and treating those as control handed over would defeat
-   START_AT_MEMORY_STICK on any boot where the user is impatient with the d-pad.
-   The test is the one the user specified -- a press that actually MOVES the
-   cursor (to another column, or another row within it) before we've landed on
-   Memory Stick. Movement we caused ourselves (prog_cursor_move_until) doesn't
-   count, and neither does movement with no press behind it (the boot slide,
-   the disc focus, rows shifting as media items register).
-
-   Must be called from boot_focus_thread only: it is the single controller
-   poller during boot (a second concurrent poller freezes input). */
+/* Boot's central poll point. A press itself cancels immediately; waiting for a
+   cursor delta allowed one queued correction to snap back before cancellation
+   was noticed. */
 static void boot_watch_user_takeover(void)
 {
-	SceCtrlData pad;
-	u32 obj, now = sceKernelGetSystemTimeLow();
-	int col, row;
-
-	if (sceCtrlPeekBufferPositive(&pad, 1) > 0 &&
-	    (pad.Buttons & (PSP_CTRL_UP | PSP_CTRL_DOWN |
-		PSP_CTRL_LEFT | PSP_CTRL_RIGHT))) {
-		boot_user_nav = 1;
-		boot_watch_press = now;
-	}
-
-	if (start_at_boot_cancelled || !scene_ctx || !TopcatPositionFunc)
-		return;
-	obj = *(u32 *)(scene_ctx + 0xA6C);
-	if (!obj)
-		return;
-	col = *(int *)(obj + 0x338);
-	row = TopcatPositionFunc((void *)obj, col);
-
-	if (boot_watch_col < 0) {          /* first sample: baseline only */
-		boot_watch_col = col;
-		boot_watch_row = row;
-		return;
-	}
-	if (col == boot_watch_col && row == boot_watch_row)
-		return;
-	boot_watch_col = col;
-	boot_watch_row = row;
-
-	/* Attribute the move. The press window (~500ms) is generous enough to
-	   cover a quick tap whose button release beats our next 60ms sample. */
-	if (prog_cursor_move_busy || (int)(prog_cursor_move_until - now) > 0)
-		return;                    /* our own park/navigate */
-	if (!boot_watch_press || (int)(now - boot_watch_press) >= 500000)
-		return;                    /* no press behind it */
-	if (boot_ms_established)
-		return;                    /* already snapped; normal release rules */
-
-	start_at_boot_cancelled = 1;
+	cancel_pending_snaps_on_dpad("boot-watch");
 }
 
 /* See the declaration comment. Waits out the boot slide / disc-focus race,
@@ -2153,14 +2807,45 @@ static int boot_focus_thread(SceSize args, void *argp)
 	u32 obj = 0;
 	int i, game_disp, row, cur_col;
 	(void)args; (void)argp;
+	xlog_focus_state("boot-focus-start", 0);
 
 	for (i = 0; i < 400; i++) {        /* wait for the scene, ~10s cap */
+		if (cancel_pending_snaps_on_dpad("boot-scene-wait")) {
+			cl_focus_only_pending = 0;
+			ms_park_redirect_until = 0;
+			boot_focus_thread_running = 0;
+			disarm_pro_sync_umd_start_at("boot-cancelled");
+			return 0;
+		}
 		if (scene_ctx) {
 			obj = *(u32 *)(scene_ctx + 0xA6C);
 			if (obj && *(int *)(obj + 0x334) > 0)
 				break;
 		}
 		sceKernelDelayThread(25000);
+	}
+	if (!wait_for_xmb_boot_build_ready(1)) {
+		xlog("FOCUS boot worker: XMB build-ready timeout");
+		cl_focus_only_pending = 0;
+		ms_park_redirect_until = 0;
+		boot_focus_thread_running = 0;
+		disarm_pro_sync_umd_start_at("boot-build-timeout");
+		return 0;
+	}
+	if (snap_cancelled_by_dpad) {
+		cl_focus_only_pending = 0;
+		ms_park_redirect_until = 0;
+		boot_focus_thread_running = 0;
+		disarm_pro_sync_umd_start_at("boot-cancelled");
+		return 0;
+	}
+	wait_for_inserted_umd_row_settle();
+	if (snap_cancelled_by_dpad) {
+		cl_focus_only_pending = 0;
+		ms_park_redirect_until = 0;
+		boot_focus_thread_running = 0;
+		disarm_pro_sync_umd_start_at("boot-cancelled");
+		return 0;
 	}
 	/* PREEMPTIVE PLACEMENT -- put the cursor on target NOW, before the settle.
 
@@ -2188,11 +2873,7 @@ static int boot_focus_thread(SceSize args, void *argp)
 		int pre_row;
 
 		if (start_at_ms_flag) {
-			pre_row = FindMediaRowFunc ?
-				FindMediaRowFunc((void *)scene_ctx, pre_disp,
-					MS_MEDIA_GROUP) : -1;
-			if (pre_row < 0)
-				pre_row = ms_boot_row;
+			pre_row = boot_start_at_target_row(pre_disp);
 		} else {
 			pre_row = (obj && TopcatPositionFunc) ?
 				TopcatPositionFunc((void *)obj, pre_disp) : -1;
@@ -2201,7 +2882,21 @@ static int boot_focus_thread(SceSize args, void *argp)
 		}
 		xlog("boot_focus: preemptive nav col=%d row=%d (cur_col=%d)",
 			pre_disp, pre_row, obj ? *(int *)(obj + 0x338) : -1);
-		if (pre_row >= 0 && NavigateTopMenuFunc) {
+		/* PRO ignores NavigateTopMenuFunc's row argument. The UMD transaction is
+		   quiet now, so park the still-hidden Game list first; entering Game then
+		   reveals Memory Stick already selected instead of visibly walking down
+		   one row at a time afterward. The full PAF helper relayouts multi-row
+		   moves atomically and is safe here because the media build has settled. */
+		if (pro_sync_umd_start_at && pre_row >= 0 &&
+		    !cancel_pending_snaps_on_dpad("pro-preposition")) {
+			xlog("FOCUS PRO pre-position Game col=%d row=%d", pre_disp,
+				pre_row);
+			scroll_game_col_to_row(pre_disp, pre_row);
+		}
+		if (pre_row >= 0 && NavigateTopMenuFunc && xmb_interactive() &&
+		    !cancel_pending_snaps_on_dpad("boot-preemptive")) {
+			xlog("FOCUS boot preemptive navigate col=%d row=%d", pre_disp,
+				pre_row);
 			note_programmatic_cursor_move();
 			NavigateTopMenuFunc((void *)scene_ctx, pre_disp, pre_row);
 			note_programmatic_cursor_move();
@@ -2214,12 +2909,20 @@ static int boot_focus_thread(SceSize args, void *argp)
 	   were going to do. Runs with START_AT off too: this thread also owns the
 	   plain snap-to-Game whenever a category left of Game is hidden, and that
 	   snap must be just as interruptible as the Memory-Stick park. */
-	for (i = 0; i < 20; i++) {          /* 20 * 60ms = 1.2s */
+	/* PRO's row has already been committed in the background, so it needs only
+	   one input/cursor sample before entering the late-slide watchdog. Other
+	   CFW paths retain the historical 1.2-second settle unchanged. */
+	for (i = 0; i < (pro_sync_umd_start_at ? 1 : 20); i++) {
 		boot_watch_user_takeover();
 		sceKernelDelayThread(60000);
 	}
-	if (start_at_boot_cancelled)
+	if (start_at_boot_cancelled) {
+		cl_focus_only_pending = 0;
+		ms_park_redirect_until = 0;
+		boot_focus_thread_running = 0;
+		disarm_pro_sync_umd_start_at("boot-cancelled");
 		return 0;
+	}
 
 	/* Exception (user spec): a movie UMD with START_AT_MEMORY_STICK off
 	   keeps the native behavior -- boot lands on Video>UMD. Everything
@@ -2227,17 +2930,14 @@ static int boot_focus_thread(SceSize args, void *argp)
 	   column's natural cursor row without it). */
 	if (!start_at_ms_flag && sceUmdCheckMedium() > 0 &&
 	    current_umd_is_video() > 0) {
+		boot_focus_thread_running = 0;
+		disarm_pro_sync_umd_start_at("movie-native-focus");
 		return 0;
 	}
 
-	/* Hold the Game focus through the whole boot window instead of exiting
-	   on first success: the boot slide runs LATE and previously bounced the
-	   focus to its clamped target (rightmost visible) after we had already
-	   declared victory and exited (hardware log). Only correct when the
-	   focus sits on that clamp target, so a user deliberately moving to any
-	   other column during the window is never fought; the trade-off is that
-	   manually selecting the clamp-target column itself within ~10s of boot
-	   gets pulled back once. */
+	/* Hold Game only while boot remains untouched. The firmware slide can run
+	   late, so this window catches it; the central d-pad gate terminates the
+	   window on the press itself, before any possible reassertion. */
 	{
 		int total_visible = 8 - top_category_hidden_count;
 		int slide_target = (total_visible > 5) ? 5 : total_visible - 1;
@@ -2263,12 +2963,8 @@ static int boot_focus_thread(SceSize args, void *argp)
 		int poll = 60000;
 		int on_game = 0;                   /* Game has settled at least once */
 		int bounces = 0;                   /* slide bounces corrected */
-		/* This is the SINGLE controller poller during boot (a second concurrent
-		   poller freezes input). Poll fast (60ms) so a user d-pad press sets
-		   boot_user_nav quickly and every boot snapback stands down promptly. The
-		   slide-settle timeout is kept TIME-based (not iteration-based) so the
-		   faster cadence doesn't shorten the anti-slide protection window. */
-		u32 bf_start = sceKernelGetSystemTimeLow();
+		/* This is the single controller poller during boot. Every press latches
+		   cancellation globally and this loop exits immediately. */
 
 		for (i = 0; i < cap; i++) {         /* START_AT ~8s @60ms, else ~3s @250ms */
 			int video_disp = -1;
@@ -2280,48 +2976,11 @@ static int boot_focus_thread(SceSize args, void *argp)
 				break;
 			game_disp = adjust_topitem_for_hidden_categories(5);
 
-			/* Poll the controller directly (reliable, unlike the sporadic
-			   read-hook). ANY direction press flags user navigation, which
-			   stands the boot MS park / row-hold / column watchdog down -- BUT
-			   only ONCE the boot slide has settled. An early press (before the
-			   slide clamps to the rightmost column) must NOT release, or the
-			   slide wins and lands on Network. The slide is settled when we've
-			   caught it (bounces), or Game is itself the slide target (nothing
-			   to catch), or a timeout. */
-			/* Sets boot_user_nav on any press, and cancels this boot's cursor
-			   work entirely if a press has actually moved the cursor before we
-			   got where we were going -- the user has taken over, so stop here
-			   and leave their navigation alone. Runs regardless of START_AT:
-			   with the flag off this thread still snaps the column to Game
-			   (boot slide lands on Network/PSN when they're visible), and that
-			   snap must respect a d-pad press too. The START_AT park/hold in
-			   start_at_ms_thread stands down on the same flag. */
+			/* A press alone is sufficient. Do not wait for the cursor to move and
+			   do not retain any boot-slide exception after input. */
 			boot_watch_user_takeover();
 			if (start_at_boot_cancelled)
 				break;
-
-			if (start_at_ms_flag) {
-				/* Release on the user's press ONLY once the boot slide can no
-				   longer steal focus: we've caught its bounce (bounces>=1), or
-				   Game is itself the rightmost column so there's no slide to
-				   catch (game_disp==slide_target), or a safety timeout. Without
-				   this, an early press releases us before the LATE slide fires
-				   and it clamps the cursor onto Network/PSN with no correction
-				   (hardware log: est latched at ~t56, Up at ~t63, slide to PSN
-				   at ~t65 after we'd already quit). */
-				int slide_settled = (bounces >= 1) ||
-					(game_disp == slide_target) ||
-					((int)(sceKernelGetSystemTimeLow() - bf_start)
-						>= 6000000);   /* ~6s safety timeout */
-				/* Adrenaline: release the moment the user navigates (no slide-
-				   settle wait) so a d-pad press immediately relinquishes the
-				   column watchdog -- the boot slide there doesn't need the 6s
-				   guard, and holding through it caused the bounceback. */
-				if (boot_user_nav && boot_ms_established &&
-				    (slide_settled || g_adrenaline)) {
-					break;
-				}
-			}
 			if (game_disp == slide_target && !start_at_ms_flag)
 				break;             /* slide already lands on Game */
 			/* START_AT: the boot-time jump-to-video-disc does NOT pass
@@ -2331,23 +2990,39 @@ static int boot_focus_thread(SceSize args, void *argp)
 			if (start_at_ms_flag && !hide_top_category(4))
 				video_disp = adjust_topitem_for_hidden_categories(4);
 			cur_col = *(int *)(obj + 0x338);
-			/* Latch "Game>Memory Stick established" the first time the cursor is
-			   actually on MS in the Game column. On that transition, forget any
-			   early press that fired before we landed -- only a fresh press AFTER
-			   landing should release the boot holds (an early press must not let
-			   the later boot slide win and land on Network). */
+			/* Latch "Game>Memory Stick established" once it is truly selected. */
 			if (start_at_ms_flag && cur_col == game_disp && FindMediaRowFunc &&
 			    TopcatPositionFunc) {
-				int msr = FindMediaRowFunc((void *)scene_ctx, game_disp,
-					MS_MEDIA_GROUP);
+					int msr = boot_start_at_target_row(game_disp);
 				int cr = TopcatPositionFunc((void *)obj, game_disp);
 				if (msr >= 0 && cr == msr) {
-					if (!boot_ms_established)
-						boot_user_nav = 0;
 					boot_ms_established = 1;
 				}
 			}
 			if (cur_col == game_disp) {
+				/* The focus-only CL path has no second row worker. Once the UMD
+				   transaction is settled, keep this single worker responsible for
+				   placing Game on Memory Stick as well as holding the Game column. */
+				if (start_at_ms_flag && cl_focus_only_start_at &&
+				    FindMediaRowFunc && TopcatPositionFunc) {
+					int msr = boot_start_at_target_row(game_disp);
+					int cr = TopcatPositionFunc((void *)obj, game_disp);
+					if (msr >= 0) {
+						ms_boot_row = msr;
+						if (cr != msr && xmb_interactive()) {
+							if (pro_sync_umd_start_at)
+								pro_sync_umd_row_step((void *)scene_ctx,
+									game_disp, msr);
+							else if (!cancel_pending_snaps_on_dpad(
+								"boot-same-column")) {
+								note_programmatic_cursor_move();
+								NavigateTopMenuFunc((void *)scene_ctx,
+									game_disp, msr);
+								note_programmatic_cursor_move();
+							}
+						}
+					}
+				}
 				on_game = 1;
 				/* Row-hold (keeping the cursor on Memory Stick within Game) is
 				   done by start_at_ms_thread. boot_focus only holds the COLUMN
@@ -2387,12 +3062,10 @@ static int boot_focus_thread(SceSize args, void *argp)
 				   snap onto Game>Memory Stick near-instant even with Network/PSN
 				   still visible to the right. */
 				int should = !navigated ||
-					(g_adrenaline && !boot_user_nav) ||
+					g_adrenaline ||
 					(cur_col == slide_target &&
-					 game_disp != slide_target &&
-					 !(g_adrenaline && boot_user_nav)) ||
-					(video_disp >= 0 && cur_col == video_disp &&
-					 !boot_user_nav);
+					 game_disp != slide_target) ||
+					(video_disp >= 0 && cur_col == video_disp);
 
 				if (should) {
 					/* Count only a settled departure to the slide's clamp
@@ -2409,11 +3082,7 @@ static int boot_focus_thread(SceSize args, void *argp)
 					   case). If MS isn't known yet, SKIP the re-assert rather
 					   than yank onto Resume Game. */
 					if (start_at_ms_flag) {
-						row = FindMediaRowFunc ?
-							FindMediaRowFunc((void *)scene_ctx,
-								game_disp, MS_MEDIA_GROUP) : -1;
-						if (row < 0)
-							row = ms_boot_row;
+						row = boot_start_at_target_row(game_disp);
 					} else {
 						row = TopcatPositionFunc ?
 							TopcatPositionFunc((void *)obj,
@@ -2422,6 +3091,10 @@ static int boot_focus_thread(SceSize args, void *argp)
 							row = 0;
 					}
 					if (row >= 0) {
+						if (cancel_pending_snaps_on_dpad("boot-loop-navigate"))
+							break;
+						xlog("FOCUS boot loop navigate from=%d to=%d row=%d i=%d",
+							cur_col, game_disp, row, i);
 						note_programmatic_cursor_move();
 						NavigateTopMenuFunc((void *)scene_ctx,
 							game_disp, row);
@@ -2443,6 +3116,11 @@ static int boot_focus_thread(SceSize args, void *argp)
 		}
 	}
 
+	cl_focus_only_pending = 0;
+	ms_park_redirect_until = 0;
+	boot_focus_thread_running = 0;
+	disarm_pro_sync_umd_start_at("boot-complete");
+	xlog_focus_state("boot-focus-end", 0);
 	return 0;
 }
 
@@ -2455,6 +3133,7 @@ static int start_at_ms_thread(SceSize args, void *argp)
 	/* This thread owns Memory-Stick parking through the whole boot settle;
 	   keep maybe_jump out of the way until we're done (cleared at the end). */
 	boot_settling = 1;
+	xlog_focus_state("readd-worker-start", 0);
 
 
 	/* Wait for the XMB-ready signal: the scene's current top-category field
@@ -2467,6 +3146,8 @@ static int start_at_ms_thread(SceSize args, void *argp)
 	   hidden -- on timeout we re-add anyway; the cursor is long placed by
 	   then, so it still stays on Memory Stick. */
 	for (i = 0; i < 400; i++) {        /* 400 * 25ms = ~10s cap */
+		if (!boot_focus_thread_running)
+			cancel_pending_snaps_on_dpad("readd-scene-wait");
 		if (!boot_hide_for_ms)
 			break;
 		/* The user navigated away before Game was ever focused: that signal
@@ -2481,6 +3162,12 @@ static int start_at_ms_thread(SceSize args, void *argp)
 		}
 		sceKernelDelayThread(25000);   /* 25ms */
 	}
+
+	/* The column can report Game before its UMD/media construction has left the
+	   critical section. Never mutate that list until the build flag has stayed
+	   clear long enough to rule out the transient clear/re-set window. */
+	if (!wait_for_xmb_boot_build_ready(!boot_focus_thread_running))
+		xlog("readd worker: XMB build-ready timeout; using legacy fallback");
 
 	/* Stop hiding, then re-add the saved copies directly -- incrementally,
 	   the way a real disc/card insert adds an item -- using the container +
@@ -2547,6 +3234,8 @@ static int start_at_ms_thread(SceSize args, void *argp)
 		int gcol0 = adjust_topitem_for_hidden_categories(5);
 		int w;
 		for (w = 0; w < 28; w++) {          /* ~0.85s @ 30ms */
+			if (!boot_focus_thread_running)
+				cancel_pending_snaps_on_dpad("readd-ms-settle");
 			if (start_at_boot_cancelled)
 				break;
 			u32 obj0 = *(u32 *)(scene_ctx + 0xA6C);
@@ -2576,6 +3265,10 @@ static int start_at_ms_thread(SceSize args, void *argp)
 		   boot cursor is off Resume Game (CL suppression already left it on the
 		   MS category). */
 		for (i = 0; i < 45; i++) {          /* ~4.5s cap after the 0.8s settle */
+			if (!boot_focus_thread_running)
+				cancel_pending_snaps_on_dpad("readd-ms-find");
+			if (start_at_boot_cancelled)
+				break;
 			ms_row = FindMediaRowFunc ?
 				FindMediaRowFunc((void *)scene_ctx, gcol, MS_MEDIA_GROUP) : -1;
 			if (ms_row >= 0)
@@ -2594,19 +3287,16 @@ static int start_at_ms_thread(SceSize args, void *argp)
 			ms_boot_row = ms_row;
 			/* Actively park onto Memory Stick. The boot cursor rode up to
 			   whatever sat at row 0 (System Storage / Resume Game on a Go), so
-			   it isn't on MS yet -- move it there now. Skip only if the user is
-			   already navigating post-landing; an early press still gets parked
-			   to establish Game>MS. Latch "established" right here (we just put
-			   the cursor on MS) and forget any early press, so the row-hold
-			   below drift-gates instead of force-parking the user's Up/Down. */
+			   it isn't on MS yet -- move it there now, but only while untouched.
+			   A d-pad press cancels this park; there is no early-input exception. */
 			/* Only park if the cursor hasn't already reached MS. Once
 			   boot_ms_established is set (boot_focus latches it the moment
 			   the cursor is on Game>MS, or we set it right below), the park's
 			   job is done -- firing it again would override the user's own
 			   navigation (their d-pad press can land before boot_focus's
 			   coarse poll notices, so we must not rely on boot_user_nav here). */
-			/* start_at_boot_cancelled: a d-pad press moved the cursor before
-			   we got here -- the user is driving now, so never park. */
+			/* start_at_boot_cancelled: a d-pad press occurred before we got
+			   here -- the user is driving now, so never park. */
 			if (!boot_ms_established && !start_at_boot_cancelled) {
 				scroll_game_col_to_row(gcol, ms_row);
 				boot_ms_established = 1;
@@ -2630,8 +3320,8 @@ static int start_at_ms_thread(SceSize args, void *argp)
 			   snap-to-UMD fires a beat after boot and would steal focus from
 			   Game>MS onto Game>UMD. In that layout the user wants Memory Stick
 			   to win, so for a short window we also treat the UMD item as a
-			   drift target and re-snap off it -- and keep holding through user
-			   input, so the disc snap (and an Up onto UMD) is pulled back to MS.
+			   drift target and re-snap off it while untouched. Any d-pad press
+			   terminates this hold.
 			   When categories left of Game ARE hidden, keep_ms is 0 and the
 			   loop keeps its normal pushback-preventing behavior (Up to UMD is
 			   respected, only System Storage drift is corrected). */
@@ -2640,6 +3330,8 @@ static int start_at_ms_thread(SceSize args, void *argp)
 			for (j = 0; j < 100; j++) {   /* ~10s cap */
 				u32 ar, ls;
 				int cnt, msr, c;
+				if (!boot_focus_thread_running)
+					cancel_pending_snaps_on_dpad("readd-ms-hold");
 				/* Stop holding MS the instant the user navigates (once Game>MS is
 				   established). A d-pad press ALWAYS short-circuits the hold -- it
 				   no longer waits out the config-A MS-wins window, which was
@@ -2663,8 +3355,7 @@ static int start_at_ms_thread(SceSize args, void *argp)
 						MS_MEDIA_GROUP) : -1;
 				c = (obj && TopcatPositionFunc) ?
 					TopcatPositionFunc((void *)obj, gcol) : -1;
-				/* Before the slide settles, FORCE Memory Stick (re-park any non-MS
-				   row) to establish it against an early press / the boot slide.
+				/* Before the slide settles, force Memory Stick only while untouched.
 				   After settle, re-park ONLY on a known drift target (System
 				   Storage below MS on a Go; plus UMD in config A during the
 				   MS-wins window). Up/Down to other Game items is the user
@@ -2706,6 +3397,7 @@ static int start_at_ms_thread(SceSize args, void *argp)
 		sceKernelDelayThread(5000000);
 	}
 	boot_settling = 0;
+	xlog_focus_state("readd-worker-end", 0);
 	return 0;
 }
 
@@ -3133,7 +3825,10 @@ int skip(SceVshItem *item, int location)
 	   on a later skip() instead of silently disabling START_AT for the whole
 	   boot. Bounded, so a permanently-failing create cannot spin on every one of
 	   the hundreds of item adds. */
-	if (!g_adrenaline && start_at_ms_flag && !ms_thread_started &&
+	if (XMBIH_BOOT_ASYNC_ALLOWED && !cl_focus_only_start_at &&
+	    !recovery_return_guard &&
+	    !g_adrenaline && start_at_ms_flag &&
+	    !ms_thread_started &&
 	    ms_thread_attempts < 8) {
 		SceUID tid;
 		ms_thread_attempts++;
@@ -3154,14 +3849,35 @@ int skip(SceVshItem *item, int location)
 	   thread's slide-target check handles -- or (b) START_AT_MEMORY_STICK
 	   is set (assert Game>MS over the boot-time jump-to-video-disc). All
 	   other configs boot into Game natively. */
-	if ((count_hidden_top_categories_before(5) > 0 || start_at_ms_flag) &&
+#ifdef XMBIH_LOG
+	{
+		static int decision_logged;
+		if (!decision_logged &&
+		    (count_hidden_top_categories_before(5) > 0 || start_at_ms_flag)) {
+			decision_logged = 1;
+			xlog("FOCUS boot worker decision async_allowed=%d recovery=%d pro_sync=%d hidden_before_game=%d start_ms=%d already_started=%d",
+				XMBIH_BOOT_ASYNC_ALLOWED, recovery_return_guard,
+				pro_sync_umd_start_at,
+				count_hidden_top_categories_before(5), start_at_ms_flag,
+				boot_focus_thread_started);
+		}
+	}
+#endif
+	if (XMBIH_BOOT_ASYNC_ALLOWED && !recovery_return_guard &&
+	    (count_hidden_top_categories_before(5) > 0 || start_at_ms_flag) &&
 	    !boot_focus_thread_started) {
 		SceUID tid;
 		boot_focus_thread_started = 1;
 		tid = xmbih_create_thread("xmbih_boot_focus",
 			boot_focus_thread, 0x18, 0x1000);
-		if (tid >= 0)
+		xlog("FOCUS boot worker create -> %x", (u32)tid);
+		if (tid >= 0) {
+			boot_focus_thread_running = 1;
 			sceKernelStartThread(tid, 0, NULL);
+		} else {
+			boot_focus_thread_running = 0;
+			cl_focus_only_pending = 0;
+		}
 	}
 
 	/* START_AT_MEMORY_STICK boot-hide. During the boot pass, force-hide the fixed
@@ -3183,7 +3899,7 @@ int skip(SceVshItem *item, int location)
 	   correct items and native ordering; the park still snaps to Memory Stick. */
 	if (!g_adrenaline && boot_hide_for_ms &&
 	    (!idnm("msgtop_game_savedata") || !idnm("msgtop_game_gamedl") ||
-	     (!idnm("msgshare_umd") &&
+	     (!categories_lite_hook_active && !idnm("msgshare_umd") &&
 	      !(current_umd_is_video() > 0 && !hide_top_category(4))))) {
 		if (maybe_disable_start_at_ms_from_disc_layout(item, location))
 			return 1;
@@ -3206,7 +3922,8 @@ int skip(SceVshItem *item, int location)
 				savedata_captured = 1;
 			}
 		}
-		if (!idnm("msgshare_umd") && !umd_captured) {
+		if (!categories_lite_hook_active && !idnm("msgshare_umd") &&
+		    !umd_captured) {
 			memcpy(&captured_umd, item, sizeof(SceVshItem));
 			umd_captured = 1;
 		}
@@ -3648,47 +4365,94 @@ int AddVshItemPatchedGameSavedataEf(void *a0, int topitem, SceVshItem *item)
 static int UmdVideoAddPatchedRet(void *a0, int topitem, SceVshItem *item)
 {
 	int adjusted_topitem = adjust_topitem_for_hidden_categories(topitem);
+	int ret;
+	xlog("UMD video add enter a0=%x native=%d adj=%d item=%x text=%s",
+		(u32)a0, topitem, adjusted_topitem, (u32)item,
+		item ? item->text : "(null)");
 
-	if (maybe_defer_boot_umd_add(a0, adjusted_topitem, item))
+	if (maybe_defer_boot_umd_add(a0, adjusted_topitem, item)) {
+		xlog("UMD video add deferred");
 		return 0;
-	if (maybe_suppress_media_readd(item, 3, adjusted_topitem))
+	}
+	if (maybe_suppress_media_readd(item, 3, adjusted_topitem)) {
+		xlog("UMD video add suppressed");
 		return 0;
+	}
 
-	{ g_from_wrapper = 1; return AddVshItem(a0, adjusted_topitem, item); }
+	g_from_wrapper = 1;
+	xlog("UMD video add calling next=%x", (u32)AddVshItem);
+	ret = AddVshItem(a0, adjusted_topitem, item);
+	begin_boot_umd_activity();
+	xlog("UMD video add returned %d", ret);
+	return ret;
 }
 
 static int UmdGameAddPatchedRet(void *a0, int topitem, SceVshItem *item)
 {
 	int adjusted_topitem = adjust_topitem_for_hidden_categories(topitem);
+	int ret;
+	xlog("UMD game add enter a0=%x native=%d adj=%d item=%x text=%s",
+		(u32)a0, topitem, adjusted_topitem, (u32)item,
+		item ? item->text : "(null)");
 
-	if (maybe_defer_boot_umd_add(a0, adjusted_topitem, item))
+	if (maybe_defer_boot_umd_add(a0, adjusted_topitem, item)) {
+		xlog("UMD game add deferred");
 		return 0;
-	if (maybe_suppress_media_readd(item, 4, adjusted_topitem))
+	}
+	if (maybe_suppress_media_readd(item, 4, adjusted_topitem)) {
+		xlog("UMD game add suppressed");
 		return 0;
+	}
 
-	{ g_from_wrapper = 1; return AddVshItem(a0, adjusted_topitem, item); }
+	g_from_wrapper = 1;
+	xlog("UMD game add calling next=%x", (u32)AddVshItem);
+	ret = AddVshItem(a0, adjusted_topitem, item);
+	begin_boot_umd_activity();
+	xlog("UMD game add returned %d", ret);
+	return ret;
 }
 
 static int UmdVideoSelectShiftPatched(void *ctx, int topitem)
 {
-	return TopcatSelectShiftedFunc(ctx,
-		adjust_topitem_for_hidden_categories(topitem), topitem);
+	int adj = adjust_topitem_for_hidden_categories(topitem);
+	int ret;
+	xlog("UMD video select enter ctx=%x native=%d adj=%d fn=%x",
+		(u32)ctx, topitem, adj, (u32)TopcatSelectShiftedFunc);
+	ret = TopcatSelectShiftedFunc(ctx, adj, topitem);
+	note_boot_umd_activity();
+	xlog("UMD video select returned %d", ret);
+	return ret;
 }
 
 static int UmdGameSelectShiftPatched(void *ctx, int topitem)
 {
 	if (should_suppress_umd_select_route(topitem)) {
+		xlog("UMD game select suppressed ctx=%x native=%d", (u32)ctx, topitem);
+		note_boot_umd_activity();
 		return 0;
 	}
-	return TopcatSelectShiftedFunc(ctx,
-		adjust_topitem_for_hidden_categories(topitem), topitem);
+	{
+		int adj = adjust_topitem_for_hidden_categories(topitem);
+		int ret;
+		xlog("UMD game select enter ctx=%x native=%d adj=%d fn=%x",
+			(u32)ctx, topitem, adj, (u32)TopcatSelectShiftedFunc);
+		ret = TopcatSelectShiftedFunc(ctx, adj, topitem);
+		note_boot_umd_activity();
+		xlog("UMD game select returned %d", ret);
+		return ret;
+	}
 }
 
 static int UmdTopcatPositionShiftPatched(void *obj, int topitem)
 {
 	int adjusted_topitem = adjust_topitem_for_hidden_categories(topitem);
-
-	return TopcatPositionFunc(obj, adjusted_topitem);
+	int ret;
+	xlog("UMD position enter obj=%x native=%d adj=%d fn=%x", (u32)obj,
+		topitem, adjusted_topitem, (u32)TopcatPositionFunc);
+	ret = TopcatPositionFunc(obj, adjusted_topitem);
+	note_boot_umd_activity();
+	xlog("UMD position returned %d", ret);
+	return ret;
 }
 
 /* FIX: force ICON0 (asset 2) to report "needs loading" in the compacted layout
@@ -3696,12 +4460,25 @@ static int UmdTopcatPositionShiftPatched(void *obj, int topitem)
    skipping it on a stale state slot. Re-fires each refresh until it sticks. */
 static int DiscAssetNeededWrap(void *ctx, int asset)
 {
-	int ret = DiscAssetNeeded(ctx, asset);
+	int ret;
+	xlog("UMD asset enter ctx=%x asset=%d fn=%x", (u32)ctx, asset,
+		(u32)DiscAssetNeeded);
+	ret = DiscAssetNeeded(ctx, asset);
+	xlog("UMD asset original returned %d", ret);
+	/* Guaranteed PRO synchronous START_AT trigger: these callbacks begin only
+	   after the UMD and Categories Lite rows have both finished registering. */
+	try_pro_sync_umd_start_at(ctx, "asset");
 	if (asset == 2 && top_category_hidden_count > 0 && ret != 0) {
-		if (ClearDiscAsset)
+		if (ClearDiscAsset) {
+			xlog("UMD asset clearing ctx=%x asset=%d fn=%x", (u32)ctx,
+				asset, (u32)ClearDiscAsset);
 			ClearDiscAsset(ctx, asset);
+			xlog("UMD asset clear returned");
+		}
+		note_boot_umd_activity();
 		return 0;
 	}
+	note_boot_umd_activity();
 	return ret;
 }
 
@@ -3710,19 +4487,28 @@ static int DiscAssetNeededWrap(void *ctx, int asset)
    adjust_topitem_for_hidden_categories(native), so remove there too. Catches
    every removal path (full clear, per-eject UMD/MS) since they all funnel here.
    Runs on vshmain's own thread (same context as the native removal). */
+#ifndef XMBIH_ISOLATE_NO_MEDIA_REMOVE
 static int RemoveMediaShiftWrap(void *ctx, int topitem, int group)
 {
-	int ret = RemoveMediaByRelocate(ctx, topitem, group);
+	int ret;
+	xlog("media remove enter ctx=%x native=%d group=%d fn=%x", (u32)ctx,
+		topitem, group, (u32)RemoveMediaByRelocate);
+	ret = RemoveMediaByRelocate(ctx, topitem, group);
+	xlog("media remove native returned %d", ret);
 	if (ctx && top_category_hidden_count > 0) {
 		int adj = adjust_topitem_for_hidden_categories(topitem);
 		if (adj != topitem) {
-			int r2 = RemoveMediaByRelocate(ctx, adj, group);
+			int r2;
+			xlog("media remove shifted calling adj=%d group=%d", adj, group);
+			r2 = RemoveMediaByRelocate(ctx, adj, group);
+			xlog("media remove shifted returned %d", r2);
 			if (r2 > 0)
 				ret += r2;
 		}
 	}
 	return ret;
 }
+#endif
 
 
 static int NetworkDispatchPatched(void *ctx, int a1, int a2, int a3)
@@ -3877,6 +4663,12 @@ void PatchVshMain(u32 text_addr)
 {
 	int prologue_relocatable;
 	int adrenaline_present = 0;
+	int categories_lite_hook = 0;
+	int categories_lite_matches = 0;
+	u32 preexisting_hook_target = 0;
+	u32 categories_lite_stub = 0;
+	u32 categories_lite_saved0 = 0;
+	u32 categories_lite_saved1 = 0;
 	/* Adrenaline (PSP-emu on PS Vita) ships a CEF whose XMB patcher HIJACKs the
 	   AddVshItem prologue at text_addr+0x22648 -- the SAME address our Layer-2
 	   prologue patch targets (patch[0]). On real ARK, xmbctrl patches the
@@ -3895,9 +4687,10 @@ void PatchVshMain(u32 text_addr)
 	   "XMBControl"/xmbctrl plugin here either: on real ARK that one patches
 	   CALLSITES and must keep the real-PSP path. */
 	/* Detector two: read the prologue. A CEF that patched BEFORE us has already
-	   planted a J/JAL there, which no stock vshmain has -- so that alone marks
-	   another XMB patcher regardless of what its module is called, covering the
-	   CEFs we have no name for (and any future one).
+	   planted a J/JAL there, which no stock vshmain has. Categories Lite plants
+	   the same kind of hook on ARK, so a target inside its recorded module range
+	   is explicitly excluded; every other pre-existing owner still selects the
+	   CEF behavior.
 
 	   Then decide whether our own prologue patch is SAFE to install. We relocate
 	   words [0] and [1] into add_vsh_trampoline and append `j real+8`. That is
@@ -3940,14 +4733,67 @@ void PatchVshMain(u32 text_addr)
 			return;
 		}
 
-		if (hooked)
-			adrenaline_present = 1;
+		if (hooked) {
+			preexisting_hook_target = addvsh_jump_target(real_addvsh, w0);
+			write_chain_probe(real_addvsh, w0, w1,
+				preexisting_hook_target);
+			categories_lite_hook = inspect_categories_lite_hook(real_addvsh,
+				preexisting_hook_target, &categories_lite_stub,
+				&categories_lite_saved0, &categories_lite_saved1,
+				&categories_lite_matches);
+			if (!categories_lite_hook) {
+				adrenaline_present = 1;
+			} else if (categories_lite_matches == 1 &&
+			           ((categories_lite_saved0 >> 26) == 0x02 ||
+			            (categories_lite_saved0 >> 26) == 0x03)) {
+				/* CL covered another prologue hook. Preserve the CEF-style
+				   routing that underlying owner requires. */
+				adrenaline_present = 1;
+			}
+		}
+
+#ifdef XMBIH_LOG
+		if (categories_lite_hook) {
+			u32 cl_underlying = 0;
+
+			if (categories_lite_matches == 1 &&
+			    (categories_lite_saved0 >> 26) >= 0x02 &&
+			    (categories_lite_saved0 >> 26) <= 0x03)
+				cl_underlying = addvsh_jump_target(categories_lite_stub,
+					categories_lite_saved0);
+			xlog("CL chain: matches=%d stub=%x saved0=%x saved1=%x underlying=%x",
+				categories_lite_matches, categories_lite_stub,
+				categories_lite_saved0, categories_lite_saved1,
+				cl_underlying);
+		}
+#endif
 		prologue_relocatable = !mips_is_branch(w1);
 	}
 
+	categories_lite_hook_active = categories_lite_hook;
+	{
+		int umd_medium = sceUmdCheckMedium();
+		pro_sync_umd_start_at = categories_lite_hook_active &&
+			start_at_ms_flag && g_pro_cfw && umd_medium > 0;
+		xlog("UMD PRO sync decision: cl=%d start_ms=%d pro=%d medium=%d enabled=%d",
+			categories_lite_hook_active, start_at_ms_flag, g_pro_cfw,
+			umd_medium, pro_sync_umd_start_at);
+	}
+	cl_focus_only_start_at = categories_lite_hook_active &&
+		start_at_ms_flag && !g_ark_cfw;
+	if (cl_focus_only_start_at) {
+		/* Do not withhold or asynchronously replay Game rows. PRO commits its
+		   UMD rows later than the general scene-ready signal; the single focus
+		   worker waits for that transaction and then performs START_AT. */
+		boot_hide_for_ms = 0;
+		cl_focus_only_pending = 1;
+	}
 	g_adrenaline = adrenaline_present;
-	xlog("cfw probe: g_adrenaline=%d prologue_relocatable=%d",
-		g_adrenaline, prologue_relocatable);
+	xlog("cfw probe: g_adrenaline=%d cl_hook=%d pro_sync_umd=%d owner=%x cl_base=%x cl_size=%x reloc=%d",
+		g_adrenaline, categories_lite_hook, pro_sync_umd_start_at,
+		preexisting_hook_target,
+		categories_lite_text_addr, categories_lite_text_size,
+		prologue_relocatable);
 
 
 	vsh_text_addr = text_addr;
@@ -4018,6 +4864,9 @@ void PatchVshMain(u32 text_addr)
 		list_focus_addr = text_addr + 0x3F640;
 		NavigateTopMenuFunc = (void (*)(void *, int, int))(text_addr + 0x2240C);
 		FindMediaRowFunc = (int (*)(void *, int, int))(text_addr + 0x2128C);
+		xlog("UMD funcs select=%x position=%x navigate=%x findrow=%x",
+			(u32)TopcatSelectShiftedFunc, (u32)TopcatPositionFunc,
+			(u32)NavigateTopMenuFunc, (u32)FindMediaRowFunc);
 		if (start_at_ms_flag) {
 			/* Speed up NavigateTopMenuFunc's column-slide animation so the wake
 			   resume re-entry bounce (see wake_park) is near-instant. 0x22478 is
@@ -4163,6 +5012,7 @@ void PatchVshMain(u32 text_addr)
 		/* Make media-item removal compaction-aware: wrap every call site of the
 		   remover (FUN_00023468) so it also clears the shifted column. */
 		RemoveMediaByRelocate = (int (*)(void *, int, int))(text_addr + 0x23468);
+#ifndef XMBIH_ISOLATE_NO_MEDIA_REMOVE
 		MAKE_CALL(text_addr + 0x203c8, RemoveMediaShiftWrap);
 		MAKE_CALL(text_addr + 0x203d8, RemoveMediaShiftWrap);
 		MAKE_CALL(text_addr + 0x203e8, RemoveMediaShiftWrap);
@@ -4191,10 +5041,14 @@ void PatchVshMain(u32 text_addr)
 		MAKE_CALL(text_addr + 0x2a418, RemoveMediaShiftWrap);
 		MAKE_CALL(text_addr + 0x2a428, RemoveMediaShiftWrap);
 		MAKE_CALL(text_addr + 0x2ae4c, RemoveMediaShiftWrap);
+#endif
 		/* FIX: wrap the disc-preview "asset needed?" check at all 12 sites to
 		   force the ICON0 load when categories are hidden. */
 		DiscAssetNeeded = (int (*)(void *, int))(text_addr + 0x26334);
 		ClearDiscAsset = (int (*)(void *, int))(text_addr + 0x290B4);
+		xlog("UMD funcs remove=%x asset=%x clear_asset=%x",
+			(u32)RemoveMediaByRelocate, (u32)DiscAssetNeeded,
+			(u32)ClearDiscAsset);
 		MAKE_CALL(text_addr + 0x1aae0, DiscAssetNeededWrap);
 		MAKE_CALL(text_addr + 0x1ab34, DiscAssetNeededWrap);
 		MAKE_CALL(text_addr + 0x1ac84, DiscAssetNeededWrap);
@@ -4294,7 +5148,10 @@ void PatchVshMain(u32 text_addr)
 	   returns ILLEGAL_ADDR. PSP_THREAD_ATTR_USER (0x80000000) creates a user
 	   thread Adrenaline accepts. The thread polls scene_ctx (set during the item
 	   walk) with a timeout, so creating it early here is fine. */
-	if (g_adrenaline && start_at_ms_flag && !ms_thread_started) {
+	if (XMBIH_BOOT_ASYNC_ALLOWED && !cl_focus_only_start_at &&
+	    !recovery_return_guard &&
+	    g_adrenaline && start_at_ms_flag &&
+	    !ms_thread_started) {
 		SceUID tid;
 		ms_thread_started = 1;
 		tid = xmbih_create_thread("xmbih_readd", start_at_ms_thread,
@@ -4306,6 +5163,9 @@ void PatchVshMain(u32 text_addr)
 
 	xlog("PatchVshMain: RETURNING to vsh_module start");
 }
+
+static void write_recovery_return_marker(void);
+static void write_xmbih_state(int game_disp);
 
 int OnModuleStart(SceModule2 *mod)
 {
@@ -4322,6 +5182,23 @@ int OnModuleStart(SceModule2 *mod)
 	u32 text_addr = mod->text_addr;
 
 	xlog("mod: %s text=%x", modname, text_addr);
+	if(strcmp(modname, "Game_Categories_Light") == 0) {
+		categories_lite_text_addr = text_addr;
+		categories_lite_text_size = mod->text_size;
+		/* PRO can effectively start the two VSH PRXs in either order. If
+		   XMBIH came first, CL's module_start has just purged the previous
+		   boot's marker; republish our already-resolved current layout now. */
+		write_xmbih_state(adjust_topitem_for_hidden_categories(5));
+		xlog("Categories Lite range: base=%x size=%x end=%x",
+			categories_lite_text_addr, categories_lite_text_size,
+			categories_lite_text_addr + categories_lite_text_size);
+	}
+	if(strcmp(modname, "Recovery") == 0) {
+		xlog("FOCUS Recovery module seen; arm return handoff");
+		/* LME kills the old VSH without calling module_stop, so persist the
+		   one-shot handoff immediately while Recovery is known to be active. */
+		write_recovery_return_marker();
+	}
 
 	/* Capture paf's load address as it starts, so we never have to look a
 	   module up by name (see PatchVshMain: kuKernelFindModuleByName does not
@@ -4389,6 +5266,70 @@ static void write_xmbih_state(int game_disp)
 	sceIoClose(fd);
 }
 
+/* One-shot Recovery -> restarted-VSH handoff. The marker is written only when
+   LME's Recovery module starts, then consumed and removed by the very next
+   XMBIH instance. Do not compare system time across the restart: LME resets
+   sceKernelGetSystemTimeLow() while replacing the VSH. */
+#define RECOVERY_RETURN_MAGIC 0x584D4252u  /* "XMBR" */
+static char recovery_return_path[128];
+
+static void set_recovery_return_path(void)
+{
+	int n;
+
+	strcpy(recovery_return_path, ini_path);
+	n = strlen(recovery_return_path);
+	if (n >= 4)
+		strcpy(recovery_return_path + n - 4, ".rtn");
+}
+
+static void write_recovery_return_marker(void)
+{
+	u32 data[2];
+	SceUID fd;
+	char dev[5];
+
+	set_recovery_return_path();
+	data[0] = RECOVERY_RETURN_MAGIC;
+	data[1] = sceKernelGetSystemTimeLow();
+	fd = sceIoOpen(recovery_return_path,
+		PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+	if (fd < 0) {
+		xlog("FOCUS Recovery handoff write failed=%x", (u32)fd);
+		return;
+	}
+	sceIoWrite(fd, data, sizeof(data));
+	sceIoClose(fd);
+	/* The next VSH starts immediately; force the tiny marker through the MS
+	   filesystem cache before this module disappears. */
+	dev[0] = recovery_return_path[0];
+	dev[1] = recovery_return_path[1];
+	dev[2] = recovery_return_path[2];
+	dev[3] = recovery_return_path[3];
+	dev[4] = 0;
+	sceIoSync(dev, 0);
+	xlog("FOCUS Recovery handoff written stamp=%x", data[1]);
+}
+
+static int consume_recovery_return_marker(void)
+{
+	u32 data[2];
+	SceUID fd;
+	int got;
+
+	set_recovery_return_path();
+	fd = sceIoOpen(recovery_return_path, PSP_O_RDONLY, 0);
+	if (fd < 0)
+		return 0;
+	got = sceIoRead(fd, data, sizeof(data));
+	sceIoClose(fd);
+	sceIoRemove(recovery_return_path);       /* one-shot even if malformed */
+	if (got != (int)sizeof(data) || data[0] != RECOVERY_RETURN_MAGIC)
+		return 0;
+	xlog("FOCUS Recovery handoff consumed stamp=%x (one-shot)", data[1]);
+	return 1;
+}
+
 int module_start(SceSize args, void *argp)
 {
 	/* Make ini Path */
@@ -4396,22 +5337,25 @@ int module_start(SceSize args, void *argp)
 	strrchr(ini_path, '/')[1] = 0;
 	strcpy(ini_path + strlen(ini_path), "xmbih.ini");
 
+#ifdef XMBIH_CHAIN_PROBE
+	strcpy(chainlog_path, ini_path);
+	strcpy(chainlog_path + strlen(chainlog_path) - 4, ".chn");
+#endif
 #ifdef XMBIH_LOG
-	/* Log beside the ini, so it lands on ms0: or ef0: automatically. If this
-	   file does not exist at all after a crash, module_start never ran -- the
-	   loader rejected the PRX (unresolved import / bad module) and nothing
-	   below is implicated. */
+	/* Log beside the ini, so it lands on ms0: or ef0: automatically. Keep
+	   previous boot sessions: a crash-induced reboot must not erase the final
+	   breadcrumbs from the boot that failed. Delete the log manually when a
+	   fresh capture is wanted. If it never exists, module_start never ran. */
 	strcpy(xlog_path, ini_path);
-	strcpy(xlog_path + strlen(xlog_path) - 4, ".log");
-	{
-		SceUID fd = sceIoOpen(xlog_path,
-			PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-		if (fd >= 0)
-			sceIoClose(fd);
-	}
+	strcpy(xlog_path + strlen(xlog_path) - 4, ".txt");
 #endif
 	xlog("=== XMBIH DIAG " XMBIH_BUILD_TAG " ===");
 	xlog("module_start: entered, argp=%s", (const char *)argp);
+	recovery_return_guard = consume_recovery_return_marker();
+	if (recovery_return_guard) {
+		start_at_boot_cancelled = 1;
+		xlog("FOCUS Recovery return guard ACTIVE for this VSH session");
+	}
 #ifdef XMBIH_LOG
 	/* Prove the ini is where we think it is and is readable. If open<0 the
 	   whole config silently defaults to 0 -- which looks exactly like "the
@@ -4442,6 +5386,15 @@ int module_start(SceSize args, void *argp)
 	xlog("devkit=%x (660=%x 661=%x)", devkit, FW(0x660), FW(0x661));
 	psp_model = kuKernelGetModel();
 	xlog("model=%d", psp_model);
+	g_ark_cfw = (*(volatile u32 *)ARK_CONFIG == ARK_CONFIG_MAGIC);
+	{
+		int hen_version = sctrlHENGetVersion();
+		g_pro_cfw = !g_ark_cfw &&
+			((hen_version >= 0x00001001 && hen_version <= 0x00001003) ||
+			 hen_version == 0x00001013);
+		xlog("CFW runtime: ark=%d pro=%d hen=%x", g_ark_cfw,
+			g_pro_cfw, hen_version);
+	}
 
 	/* Resolve the fake VSH region NOW instead of letting remap_ark_topitem
 	   trigger it lazily during the vsh item walk. The call is unchanged and its
@@ -4478,7 +5431,8 @@ int module_start(SceSize args, void *argp)
 		/* START_AT_MEMORY_STICK stays active regardless of an inserted UMD
 		   (movie or game). A disc only disables the UMD Update entry, not the
 		   Memory-Stick park target or the ARK item ordering. */
-		boot_hide_for_ms = 1;
+		boot_hide_for_ms =
+			(recovery_return_guard || !XMBIH_BOOT_ASYNC_ALLOWED) ? 0 : 1;
 		/* Game's displayed index = 5 minus any hidden pre-Game categories,
 		   so the XMB-ready signal matches regardless of what's hidden. */
 		start_ms_game_index = adjust_topitem_for_hidden_categories(5);
