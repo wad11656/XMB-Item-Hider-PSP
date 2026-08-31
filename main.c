@@ -76,10 +76,15 @@ static int g_ark_cfw;
    this runtime flag so the already-working ARK/LME paths are untouched. */
 static int g_pro_cfw;
 /* With CL on a non-ARK CFW, one focus worker owns START_AT after the native
-   UMD/list transaction has settled. The old boot-hide/re-add worker mutated
-   the Game list concurrently and crashes PRO as the UMD rows are committed. */
+   UMD/list transaction has settled. The boot-hide/re-add worker otherwise runs
+   concurrently with CFW media startup; PRO crashes while committing UMD rows,
+   and LME can fault inside its ISO driver before the UMD row is even added. */
 static volatile int cl_focus_only_start_at;
 static volatile int cl_focus_only_pending;
+/* Inserted-UMD CL boots defer creation of the focus worker until the CFW's
+   native UMD select returns. This keeps even its read-only polling out of the
+   fragile initial item/media transaction. */
+static volatile int cl_defer_boot_focus_for_umd;
 /* PRO+CL with an inserted UMD cannot safely let a focus worker mutate the Game
    list while vshmain is committing media rows. Row movement therefore stays
    on vshmain's asset thread; the delayed worker only holds the final column. */
@@ -91,6 +96,15 @@ static volatile int pro_sync_umd_nav_done;
 static volatile int pro_sync_umd_row_busy;
 static volatile int boot_umd_activity_seen;
 static volatile u32 boot_umd_activity_at;
+/* When START_AT deliberately suppresses the native UMD focus, the synchronous
+   row add has already returned and there is no select/position transaction to
+   outwait. Use a shorter debounce while retaining the full quiet interval for
+   every unsuppressed media path. */
+static volatile int cl_boot_umd_select_suppressed;
+/* The deferred focus worker starts only after both the UMD-focus decision and
+   CL's Game-column Memory Stick registration have completed. Either event may
+   arrive first depending on CFW/load timing. */
+static volatile int cl_boot_ms_row_registered;
 /* Categories Lite's multi-MS AddVshItem hook returns the row of the first MS
    category. Its synthetic rows do not retain firmware media group 7, so this
    is the authoritative START_AT row when FindMediaRow cannot identify one. */
@@ -285,6 +299,13 @@ static volatile int snap_cancelled_by_dpad = 0;
    XMBIH instance consumes it and blocks all asynchronous focus work for that
    one VSH session. */
 static volatile int recovery_return_guard = 0;
+/* Set by module_stop. Every worker checks it before touching scene_ctx or any
+   vshmain function pointer: those all point INTO vsh_module, which is torn down
+   on a VSH reset while our threads are still running. XMBIH never had a
+   module_stop and never stopped a single one of its six threads, so on reset
+   they kept polling freed memory -- "crash before the VSH even restarted"
+   (hardware, PRO 2026-08-30). */
+static volatile int g_shutting_down = 0;
 /* Set to now + ~250ms whenever WE move the cursor (a park or a navigate we
    issue). The takeover watch below ignores cursor movement inside that window,
    so our own park isn't mistaken for the user's navigation when a direction
@@ -319,7 +340,7 @@ PSP_MODULE_INFO("XMBIH", 0x0007, 1, 3);
    confused for one another when comparing boots across CFWs. Bump it whenever
    you hand a new .prx to a tester. */
 #ifndef XMBIH_BUILD_TAG
-#define XMBIH_BUILD_TAG "pro-sync-umd-log-6"
+#define XMBIH_BUILD_TAG "oldtail-restored"
 #endif
 static char xlog_path[64];
 
@@ -586,6 +607,13 @@ int (* umdIoOpen)(PspIoDrvFileArg* arg, char* file, int flags, SceMode mode);
    captures nothing from PatchVshMain (it only references globals), so the
    lift is behaviourally identical except it doesn't crash. */
 static int start_at_ms_flag;    /* defined further down (START_AT_MEMORY_STICK) */
+#ifdef XMBIH_LOG
+/* Bumped from inside the isofs driver path, where file I/O is unsafe. Reported
+   from PatchVshMain / the boot worker, which are ordinary contexts. */
+static volatile int umd_io_calls;
+static volatile int umd_io_blocked;
+#endif
+
 static int umdIoOpenPatched(PspIoDrvFileArg* arg, char* file, int flags, SceMode mode)
 {
 	int blocked, ret;
@@ -603,14 +631,22 @@ static int umdIoOpenPatched(PspIoDrvFileArg* arg, char* file, int flags, SceMode
 	   flags are static for the boot) and best avoided in that context. */
 	blocked = strcmp(file, "/PSP_GAME/SYSDIR/UPDATE/PARAM.SFO") == 0 &&
 		(set[58] || set[54] || start_at_ms_flag || set[4]);
-	xlog("UMD IO enter file=%s flags=%x mode=%x arg=%x next=%x blocked=%d",
-		file, (u32)flags, (u32)mode, (u32)arg, (u32)umdIoOpen, blocked);
-	if (blocked) {
-		xlog("UMD IO blocked update PARAM.SFO -> -1");
+	/* NO LOGGING IN HERE. xlog does sceIoOpen/write/close on ms0:, and this
+	   function runs inside isofs's IoOpen callback -- that re-enters the I/O
+	   subsystem from within an I/O driver path. DIAG boots repeatedly died
+	   between the two xlog calls that used to bracket this branch, with nothing
+	   but `if (blocked)` in between, i.e. the fault was in the logging rather
+	   than in the code being traced (hardware, PRO 2026-08-30; the same shape
+	   as the earlier xlog_focus_state stale-pointer bug).
+	   Count instead; the counters are reported from a safe context. */
+#ifdef XMBIH_LOG
+	umd_io_calls++;
+	if (blocked)
+		umd_io_blocked++;
+#endif
+	if (blocked)
 		return -1;
-	}
 	ret = umdIoOpen(arg, file, flags, mode);
-	xlog("UMD IO return file=%s ret=%x", file, (u32)ret);
 	return ret;
 }
 
@@ -703,6 +739,7 @@ static u32 paf_list_setrow_addr = 0;
 /* scePaf_Module's text_addr, captured in OnModuleStart (see PatchVshMain). */
 static volatile u32 paf_text_addr = 0;
 static void maybe_jump_game_cursor_to_ms(SceVshItem *item, int topitem, int row);
+static void start_boot_focus_thread_now(const char *source);
 static int hide_top_category(int index);
 static int UmdGameSelectShiftPatched(void *ctx, int topitem);
 static volatile u32 vsh_text_addr = 0;
@@ -818,24 +855,80 @@ static int inspect_categories_lite_hook(u32 real_addvsh, u32 target,
 		return 1;
 	}
 
-	/* The first two handler words are relocated at load time; its frame setup
-	   and saved-register sequence are stable in the bundled PRX. */
+	/* The first two handler words are relocated at load time; the frame setup
+	   and saved-register sequence below match the bundled PRX exactly. */
 	if (_lw(target + 8) != 0x27BDFFD8 ||
 	    _lw(target + 12) != 0xAFB30010 ||
 	    _lw(target + 16) != 0xAFB2000C ||
-	    _lw(target + 20) != 0xAFB00004)
-		return 0;
+	    _lw(target + 20) != 0xAFB00004) {
+		/* FALLBACK -- do not fail closed on an exact-opcode match.
+
+		   That signature is Categories Lite's COMPILED prologue: its stack
+		   frame size and saved-register offsets. Any CL rebuild that changes
+		   AddVshItemPatched's frame invalidates it. Hardware, PRO 2026-08-30:
+		   a CL rebuild moved the frame from -40 to -80 (27bdffb0/afb30038/
+		   afb20034/afb0002c), detection failed, and XMBIH fell through to a
+		   path it had never run -- first mistaking PRO for Adrenaline, then
+		   crashing the XMB once that was gated off.
+
+		   On a POSITIVELY identified native CFW, Adrenaline is impossible, so a
+		   hooked prologue whose owner opens like an ordinary compiled C
+		   function (`addiu sp,sp,-N`) is Categories Lite. This reads nothing we
+		   have not already read, and it survives CL rebuilds. Off native CFW the
+		   strict signature still governs, so Adrenaline/Epinephrine detection is
+		   unchanged. */
+		u32 w = _lw(target + 8);
+
+		if ((g_pro_cfw || g_ark_cfw) &&
+		    (w & 0xFFFF0000) == 0x27BD0000 && (w & 0x8000)) {
+			xlog("CL detected by frame-shape fallback: target=%x w=%x "
+				"(exact signature stale -- update it)", target, w);
+			/* Stub search still runs below; it just may not resolve. */
+		} else {
+			return 0;
+		}
+	}
 
 	return_jump = 0x08000000 |
 		(((real_addvsh + 8) & 0x0FFFFFFC) >> 2);
 	{
+		/* Find CL's saved-prologue trampoline by its STRUCTURE, not by a fixed
+		   delta from the handler. The trampoline always ends `j real+8; nop` --
+		   that is how the hook returns -- so scanning forward from the handler
+		   for that pair locates it whatever CL's layout is.
+
+		   CL_ADDVSH_STUB_DELTA is tried first as a fast path, but it must not be
+		   the only route: it is a build-specific offset (0x39B4 for the bundled
+		   PRX) and today's CL is 0x3A28, so the fixed probe missed and left
+		   matches=0. That is worse than not detecting CL at all -- XMBIH then
+		   believes it understands a chain it has not resolved and patches the
+		   prologue blind, which crashed the XMB during the boot item walk on PRO
+		   (2026-08-30). The scan stays inside CL's own module: the stub sits a
+		   few KB past the handler, well within .text. */
 		u32 candidate_stub = target + CL_ADDVSH_STUB_DELTA;
+		u32 off;
+
 		if (_lw(candidate_stub + 8) == return_jump &&
 		    _lw(candidate_stub + 12) == 0) {
 			*stub_out = candidate_stub;
 			*saved0_out = _lw(candidate_stub);
 			*saved1_out = _lw(candidate_stub + 4);
 			*matches_out = 1;
+		} else {
+			for (off = 0; off <= 0x8000; off += 4) {
+				u32 cand = target + off;
+				if (_lw(cand + 8) == return_jump &&
+				    _lw(cand + 12) == 0) {
+					*stub_out = cand;
+					*saved0_out = _lw(cand);
+					*saved1_out = _lw(cand + 4);
+					*matches_out = 1;
+					xlog("CL stub found by scan at +%x "
+						"(fixed delta %x stale)",
+						off, (u32)CL_ADDVSH_STUB_DELTA);
+					break;
+				}
+			}
 		}
 	}
 
@@ -864,7 +957,9 @@ int AddVshItemFilter(void *a0, int topitem, SceVshItem *item)
 	int adjusted_topitem = topitem;
 	/* CL may rewrite this same item in place (msgshare_ms -> gc4/gcv_*), so
 	   remember its original identity before forwarding through the chain. */
-	int was_memory_stick = item && !strcmp(item->text, "msgshare_ms");
+	int was_memory_stick = item &&
+		(!strcmp(item->text, "msgshare_ms") ||
+		 (categories_lite_hook_active && !strcmp(item->text, "gc4")));
 
 	refresh_adrenaline_detection();
 	/* Was this item forwarded by a callsite wrapper (already shifted+hidden)?
@@ -922,9 +1017,23 @@ int AddVshItemFilter(void *a0, int topitem, SceVshItem *item)
 	}
 #endif
 
-	/* Race mitigation: yield per add so our re-add/scroll below never runs
-	   ahead of vshmain's list rebuild during Settings/USB transitions. */
-	sceKernelDelayThread(15000);
+	/* NO YIELD HERE. There used to be a sceKernelDelayThread(15000) on this
+	   line -- a per-add "race mitigation" so our re-add/scroll could not run
+	   ahead of vshmain's list rebuild during Settings/USB transitions.
+
+	   It caused an intermittent XMB crash on PRO: 15ms of sleep on EVERY item
+	   add, inside vshmain's own build walk, hands the CPU to other threads at a
+	   point vshmain does not expect. The failure was localised here by pairing
+	   each add[N] log with an exit[N] log -- the crash boots showed add[N] with
+	   no exit[N], i.e. the fault was inside this filter, on the Game-column
+	   Memory Stick add, while the trampoline was chained into Categories Lite
+	   and the real AddVshItem (which does disc I/O). Removing the sleep survived
+	   a dozen-plus fake-region changes and VSH resets with a UMD inserted, where
+	   the same test crashed within ~4 cycles before (hardware, PRO 2026-08-30).
+
+	   If the Settings/USB re-add race this was protecting against ever returns,
+	   the fix must NOT be a sleep inside vshmain's item walk -- gate the re-add
+	   on observable list state instead. */
 
 	if (!strcmp(item->text, "msgshare_umd")) {
 		xlog("UMD filter enter a0=%x native=%d adj=%d wrapper=%d adr=%d boot_hide=%d",
@@ -991,12 +1100,31 @@ int AddVshItemFilter(void *a0, int topitem, SceVshItem *item)
 			if (cl_focus_only_start_at && was_memory_stick && row >= 0 &&
 			    adjusted_topitem == adjust_topitem_for_hidden_categories(5)) {
 				cl_ms_target_row = row;
+				cl_boot_ms_row_registered = 1;
 				xlog("FOCUS CL Memory Stick captured col=%d row=%d",
 					adjusted_topitem, row);
+				if (cl_boot_umd_select_suppressed &&
+				    cl_defer_boot_focus_for_umd)
+					start_boot_focus_thread_now("cl-ms-row");
 			}
 			if (!strcmp(item->text, "msgshare_umd"))
 			xlog("UMD filter real AddVshItem returned row=%d", row);
 		maybe_jump_game_cursor_to_ms(item, adjusted_topitem, row);
+#ifdef XMBIH_LOG
+			/* Pairs with add[N]. If the log shows add[N] with no exit[N],
+			   the fault is INSIDE this filter; if exit[N] is present and the
+			   log stops after it, we returned cleanly and vshmain (or another
+			   thread) faulted. Nothing distinguished those two until now. */
+			{
+				static int xn;
+				if (xn < 48) {
+					xn++;
+					xlog("exit[%d]: col=%d row=%d %s", xn,
+						adjusted_topitem, row,
+						item ? item->text : "(null)");
+				}
+			}
+#endif
 		if (!strcmp(item->text, "msgshare_umd"))
 			xlog("UMD filter exit row=%d", row);
 		return row;
@@ -1439,6 +1567,9 @@ static int TrackColumnIconKeyPatched(void *ctx, int topitem, const char *icon_ke
 }
 
 #ifdef XMBIH_LOG
+/* Edge latch for xmb_interactive's e74 block, so the hot poll loop logs the
+   transition rather than every sample (see its use). */
+static int e74_block_logged;
 /* Snapshot the two foreground/error discriminators and the cursor-moving
    workers. LME's Recovery launcher may return through a different teardown
    path than a normal failed EBOOT, so capture the raw state before deciding
@@ -1447,14 +1578,35 @@ static void xlog_focus_state(const char *tag, u32 event)
 {
 	u32 ctx = scene_ctx;
 	u32 obj = ctx ? *(u32 *)(ctx + 0xA6C) : 0;
+	u32 fg14c, e2c, e74, e78;
+	int col;
+
+	/* SNAPSHOT EVERYTHING BEFORE THE FIRST WRITE.
+
+	   This used to read `obj` here, emit the event line, and only then
+	   dereference `obj + 0x338` for the second line. Every xlog is a separate
+	   sceIoOpen/write/close to the Memory Stick -- milliseconds -- so that put
+	   a multi-millisecond gap between capturing the column object and
+	   dereferencing it. vshmain rebuilds that object while the UMD's items load
+	   onto the XMB, which is precisely the window under investigation: the
+	   pointer goes stale mid-probe and the DEREFERENCE IN THE PROBE faults.
+
+	   That is consistent with how the hardware logs terminate -- on the event
+	   line of a pair, with its obj= partner missing, meaning the crash happened
+	   between the two writes rather than in the code being traced.
+
+	   Reading it all up front closes the window: the probe now dereferences
+	   nothing after it has started writing. */
+	fg14c = ctx ? *(u32 *)(ctx + 0x14C) : 0;
+	e2c   = ctx ? *(u32 *)(ctx + 0xE2C) : 0;
+	e74   = ctx ? *(unsigned char *)(ctx + 0xE74) : 0;
+	e78   = ctx ? *(u32 *)(ctx + 0xE78) : 0;
+	col   = obj ? *(int *)(obj + 0x338) : -1;
 
 	xlog("FOCUS %s event=%x ctx=%x fg14c=%x e2c=%x e74=%x e78=%x",
-		tag, event, ctx, ctx ? *(u32 *)(ctx + 0x14C) : 0,
-		ctx ? *(u32 *)(ctx + 0xE2C) : 0,
-		ctx ? *(unsigned char *)(ctx + 0xE74) : 0,
-		ctx ? *(u32 *)(ctx + 0xE78) : 0);
+		tag, event, ctx, fg14c, e2c, e74, e78);
 	xlog("FOCUS %s obj=%x col=%d msrow=%d wake=%d bootsettle=%d cancel=%d",
-		tag, obj, obj ? *(int *)(obj + 0x338) : -1, ms_boot_row,
+		tag, obj, col, ms_boot_row,
 		wake_park_thread_running, boot_settling, start_at_boot_cancelled);
 }
 #else
@@ -1576,7 +1728,7 @@ static int media_watch_thread(SceSize args, void *argp)
 	(void)args;
 	(void)argp;
 
-	while (1) {
+	while (!g_shutting_down) {
 		int inserted = MScmIsMediumInserted();
 		int usb_state = sceUsbGetState();
 		int usb_drop = (last_usb_state != 0x221 && usb_state == 0x221);
@@ -1854,6 +2006,8 @@ static void set_f12(u32 bits)
    when NOT returning from a game. */
 static int xmb_interactive(void)
 {
+	if (g_shutting_down)
+		return 0;
 	if (recovery_return_guard) {
 		xlog("FOCUS interactive blocked: Recovery return guard");
 		return 0;
@@ -1864,9 +2018,27 @@ static int xmb_interactive(void)
 	}
 
 	if (*(unsigned char *)((char *)scene_ctx + 0xE74)) {
-		xlog_focus_state("interactive-blocked-e74", 0);
+		/* TRANSITION-ONLY. This predicate is polled continuously by the boot
+		   focus worker, and each dump is TWO Memory Stick writes. Logging it
+		   every poll floods the log AND materially changes boot timing -- which
+		   is exactly how a timing-sensitive fault can appear to move between
+		   LME and PRO from one build to the next, with the instrument, not the
+		   firmware, deciding who loses the race. Report the edge, then stay
+		   quiet until the state actually changes. */
+#ifdef XMBIH_LOG
+		if (!e74_block_logged) {
+			e74_block_logged = 1;
+			xlog_focus_state("interactive-blocked-e74", 0);
+		}
+#endif
 		return 0;
 	}
+#ifdef XMBIH_LOG
+	if (e74_block_logged) {
+		e74_block_logged = 0;
+		xlog_focus_state("interactive-unblocked", 0);
+	}
+#endif
 	return 1;
 }
 
@@ -1905,14 +2077,16 @@ static int wait_for_xmb_boot_build_ready(int poll_dpad)
 static void wait_for_inserted_umd_row_settle(void)
 {
 	int i;
+	u32 quiet_us = cl_boot_umd_select_suppressed ? 500000 : 1500000;
 
 	if (!cl_focus_only_start_at || sceUmdCheckMedium() <= 0)
 		return;
-	for (i = 0; i < 200; i++) {             /* 10s cap, 1.5s quiet required */
+	for (i = 0; i < 200; i++) {             /* 10s cap */
 		if (cancel_pending_snaps_on_dpad("umd-quiet-wait"))
 			return;
 		if (boot_umd_activity_seen &&
-		    (int)(sceKernelGetSystemTimeLow() - boot_umd_activity_at) >= 1500000)
+		    (int)(sceKernelGetSystemTimeLow() - boot_umd_activity_at) >=
+			(int)quiet_us)
 			return;
 		sceKernelDelayThread(50000);
 	}
@@ -2249,7 +2423,10 @@ static int wake_park_thread(SceSize args, void *argp)
 		sceKernelDelayThread(30000);
 		if (cancel_pending_snaps_on_dpad("wake-worker"))
 			break;
-		if (ms_boot_row < 0 || !scene_ctx || !TopcatPositionFunc)
+		/* A canceled cold-boot snap may never initialize ms_boot_row. Do not
+		   abort wake: CL's captured category row or the live group-7 walk can
+		   still resolve the target for this fresh focus session. */
+		if (!scene_ctx || !TopcatPositionFunc)
 			break;
 		obj = *(u32 *)(scene_ctx + 0xA6C);
 		if (!obj)
@@ -2317,7 +2494,12 @@ static int wake_park_thread(SceSize args, void *argp)
 			int fmr = FindMediaRowFunc ? FindMediaRowFunc((void *)scene_ctx,
 					dispcol, MS_MEDIA_GROUP) : -1;
 			int live = (walk >= 0) ? walk : fmr;
-			int aim = (live >= 0) ? live : ms_boot_row;
+			/* CL synthetic rows do not retain media group 7. Prefer CL's
+			   authoritative captured row over a stale boot cursor sample; the
+			   category can shift during wake re-registration. */
+			int fallback = (categories_lite_hook_active &&
+				cl_ms_target_row >= 0) ? cl_ms_target_row : ms_boot_row;
+			int aim = (live >= 0) ? live : fallback;
 			int target, target_is_ms;
 
 			/* Wait for the column to STOP shifting before snapping. On a Go
@@ -2341,14 +2523,18 @@ static int wake_park_thread(SceSize args, void *argp)
 				/* Memory Stick located by identity (group 7): the settled row. */
 				target = aim;
 				target_is_ms = 1;
-			} else if (ms_boot_row >= 0 && count > ms_boot_row && settle >= 20) {
-				/* No group-7 MS anywhere after ~0.6s: genuine group-8-only
-				   layout. Best-effort fall back to the boot-sampled row. */
-				target = ms_boot_row;
+			} else if (fallback >= 0 && count > fallback && settle >= 20) {
+				/* No group-7 MS anywhere after ~0.6s: CL category or genuine
+				   group-8-only layout. Use the preserved identity-derived row. */
+				target = fallback;
 				target_is_ms = 0;
+				if (settle == 20)
+					xlog("FOCUS wake fallback target cl=%d boot=%d chosen=%d count=%d",
+						cl_ms_target_row, ms_boot_row, target, count);
 			} else {
 				continue;         /* keep waiting for group-7 MS to register */
 			}
+			ms_boot_row = target;
 
 			/* Detect Resume Game FIRST (once, on the Game column), so the
 			   landed/snap logic below never misfires on it while the live MS-row
@@ -2807,6 +2993,18 @@ static int boot_focus_thread(SceSize args, void *argp)
 	u32 obj = 0;
 	int i, game_disp, row, cur_col;
 	(void)args; (void)argp;
+	/* When launched from the final CL row registration, give the synchronous
+	   AddVshItem chain time to return before inspecting scene state. Poll only
+	   the controller during this handoff so every d-pad press still cancels. */
+	if (cl_defer_boot_focus_for_umd) {
+		for (i = 0; i < 5; i++) {
+			sceKernelDelayThread(10000);
+			if (cancel_pending_snaps_on_dpad("cl-focus-handoff")) {
+				boot_focus_thread_running = 0;
+				return 0;
+			}
+		}
+	}
 	xlog_focus_state("boot-focus-start", 0);
 
 	for (i = 0; i < 400; i++) {        /* wait for the scene, ~10s cap */
@@ -2882,14 +3080,14 @@ static int boot_focus_thread(SceSize args, void *argp)
 		}
 		xlog("boot_focus: preemptive nav col=%d row=%d (cur_col=%d)",
 			pre_disp, pre_row, obj ? *(int *)(obj + 0x338) : -1);
-		/* PRO ignores NavigateTopMenuFunc's row argument. The UMD transaction is
-		   quiet now, so park the still-hidden Game list first; entering Game then
-		   reveals Memory Stick already selected instead of visibly walking down
-		   one row at a time afterward. The full PAF helper relayouts multi-row
+		/* With CL's native list intact, NavigateTopMenuFunc does not reliably
+		   honor its row argument on either PRO or LME. The media transaction is
+		   quiet now, so park the Game list first; entering Game then reveals
+		   Memory Stick already selected. The full PAF helper relayouts multi-row
 		   moves atomically and is safe here because the media build has settled. */
-		if (pro_sync_umd_start_at && pre_row >= 0 &&
-		    !cancel_pending_snaps_on_dpad("pro-preposition")) {
-			xlog("FOCUS PRO pre-position Game col=%d row=%d", pre_disp,
+		if (cl_focus_only_start_at && pre_row >= 0 &&
+		    !cancel_pending_snaps_on_dpad("cl-preposition")) {
+			xlog("FOCUS CL pre-position Game col=%d row=%d", pre_disp,
 				pre_row);
 			scroll_game_col_to_row(pre_disp, pre_row);
 		}
@@ -3013,13 +3211,8 @@ static int boot_focus_thread(SceSize args, void *argp)
 							if (pro_sync_umd_start_at)
 								pro_sync_umd_row_step((void *)scene_ctx,
 									game_disp, msr);
-							else if (!cancel_pending_snaps_on_dpad(
-								"boot-same-column")) {
-								note_programmatic_cursor_move();
-								NavigateTopMenuFunc((void *)scene_ctx,
-									game_disp, msr);
-								note_programmatic_cursor_move();
-							}
+							else
+								scroll_game_col_to_row(game_disp, msr);
 						}
 					}
 				}
@@ -3122,6 +3315,36 @@ static int boot_focus_thread(SceSize args, void *argp)
 	disarm_pro_sync_umd_start_at("boot-complete");
 	xlog_focus_state("boot-focus-end", 0);
 	return 0;
+}
+
+/* CL+START_AT with an inserted UMD must not create this worker during the
+   initial item walk. Even before it moves anything, its polling competes with
+   the CFW/CL media transaction at the exact load-order-sensitive point where
+   PRO has crashed. The UMD select/asset wrappers start it after their native
+   synchronous work returns. Boots without a UMD still start it from skip(). */
+static void start_boot_focus_thread_now(const char *source)
+{
+	SceUID tid;
+
+	if (!XMBIH_BOOT_ASYNC_ALLOWED || recovery_return_guard ||
+	    boot_focus_thread_started ||
+	    !(count_hidden_top_categories_before(5) > 0 || start_at_ms_flag))
+		return;
+	if (cancel_pending_snaps_on_dpad("boot-worker-start"))
+		return;
+
+	boot_focus_thread_started = 1;
+	tid = xmbih_create_thread("xmbih_boot_focus",
+		boot_focus_thread, 0x18, 0x1000);
+	xlog("FOCUS boot worker create source=%s -> %x", source, (u32)tid);
+	if (tid >= 0) {
+		boot_focus_thread_running = 1;
+		sceKernelStartThread(tid, 0, NULL);
+	} else {
+		boot_focus_thread_started = 0;
+		boot_focus_thread_running = 0;
+		cl_focus_only_pending = 0;
+	}
 }
 
 static int start_at_ms_thread(SceSize args, void *argp)
@@ -3552,11 +3775,46 @@ static int extras_hidden_by_region(void)
 		   PRX unloadable there (see the import audit in OnModuleStart). */
 		get_se_config_ex = (GetSEConfigExFunc)sctrlSEGetConfigEx;
 		if (get_se_config_ex) {
-			SEConfig se_config;
-			memset(&se_config, 0, sizeof(se_config));
-			if (get_se_config_ex(&se_config, sizeof(se_config)))
+			/* Oversized buffer: PRO's real SEConfig is not the 36-byte layout
+			   this header declares, and we must not overflow. */
+			static u32 cfgbuf[64];
+			unsigned char *b = (unsigned char *)cfgbuf;
+			int ret;
+
+			memset(cfgbuf, 0, sizeof(cfgbuf));
+			ret = (int)(long)get_se_config_ex((SEConfig *)cfgbuf,
+				sizeof(SEConfig));
+
+			/* SUCCESS IS ret == 0. The header types this as returning
+			   SEConfig*, so the old test `if (get_se_config_ex(...))` treated
+			   success as failure and never looked at the region -- which is why
+			   extras_hidden read 0 on every boot regardless of the region set.
+			   Measured on PRO 2026-08-30: sizes 36..80 all returned 0 with the
+			   struct populated, size 128 returned -2 (0xfffffffe). */
+			if (ret == 0) {
+				/* vshregion sits at BYTE OFFSET 14, not the 16 this header's
+				   struct computes. Same hardware capture, with Debug I set:
+				   `bytes 8-23: 0 0 0 0 0 0 12 0 ...` -- 12 is
+				   FAKE_REGION_DEBUG_TYPE_I at offset 14, while offset 16 read 0.
+				   Both candidates are logged so a region TOGGLE confirms which
+				   one actually tracks it rather than us trusting one sample. */
+				/* Byte 14 was located on PRO. ARK reports 0 there with a
+				   region set, so dump a window and let the toggle show where
+				   ARK actually keeps it. */
+				xlog("SEConfig ok: off14=%d off16=%d", b[14], b[16]);
+				xlog("SEConfig b0-15:  %d %d %d %d %d %d %d %d "
+					"%d %d %d %d %d %d %d %d",
+					b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],
+					b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]);
+				xlog("SEConfig b16-31: %d %d %d %d %d %d %d %d "
+					"%d %d %d %d %d %d %d %d",
+					b[16],b[17],b[18],b[19],b[20],b[21],b[22],b[23],
+					b[24],b[25],b[26],b[27],b[28],b[29],b[30],b[31]);
 				fake_region_hides_extras =
-					fake_region_value_hides_extras(se_config.vshregion);
+					fake_region_value_hides_extras(b[14]);
+			} else {
+				xlog("SEConfig FAILED ret=%x", (u32)ret);
+			}
 		}
 	}
 
@@ -3597,9 +3855,14 @@ static int top_category_requested_hidden(int index)
 
 	switch (index) {
 		case 1:
-			/* The plugin no longer hides the Extras top category via
-			   HIDE_ALL_EXTRAS=2. Use a fake VSH region if the whole column
-			   should disappear. */
+			/* Extras is NOT counted. HIDE_ALL_EXTRAS=2 is downgraded to 1 in
+			   module_start, and a fake-region hide is deliberately not counted
+			   either: tried on 2026-08-30 on the theory that leaving Extras
+			   empty inside the runtime column count caused the PRO crash, and
+			   DISPROVEN -- with it counted, hidden=4 gave used columns 0,1,2,3
+			   against a count of 4 (contiguous, no hole) and the XMB still
+			   crashed. Categories Lite must match this (vshitem.c
+			   load_xmbih_shift): neither side counts Extras. */
 			return 0;
 		case 2:
 			return set[2] == 2;
@@ -3650,6 +3913,22 @@ static int AdjustTopCategoryCountAndGetCount(void *ctx)
 		return 0;
 
 	count = *(int *)(obj + 0x334);
+	/* The live native column count, which is the ONE input a fake VSH region is
+	   expected to change (Extras removed -> 7 instead of 8) while the topitem
+	   indices reaching AddVshItem stay native. Log the first few so a
+	   region-hidden vs region-visible boot can be compared directly. */
+#ifdef XMBIH_LOG
+	{
+		static int n;
+		if (n < 4) {
+			n++;
+			xlog("topcat count: live=%d hidden=%d -> new=%d (game_disp=%d)",
+				count, top_category_hidden_count,
+				count - top_category_hidden_count,
+				adjust_topitem_for_hidden_categories(5));
+		}
+	}
+#endif
 	if (top_category_hidden_count <= 0)
 		return count;
 
@@ -3749,6 +4028,28 @@ static void PatchTopCategories(u32 text_addr)
 	   anyway; drop the hidden category's original into the tail instead so no
 	   visible category is duplicated. (>=2 hidden keeps the original behaviour:
 	   it has >=2 tail slots and never duplicates a visible category.) */
+	/* Fill the unused tail slots [out..8).
+
+	   Each original entry stays at its OWN physical slot. That deliberately
+	   leaves a visible category duplicated in the tail when its original index
+	   is >= out -- and that duplicate is LOAD-BEARING, not an oversight:
+	   vshmain does hardcoded per-original-index lookups, and its media remover
+	   is called with the hardcoded NATIVE column. With Game compacted to
+	   displayed 4, `remove(native 5)` only finds Game's media because slot 5
+	   still holds Game's original entry.
+
+	   Rewriting this to place hidden originals instead (2026-08-30) broke that:
+	   `remove(5)` returned 0, which forced the shifted-column removal to carry
+	   the whole job, which then collided with a visible category's native slot
+	   and crashed the XMB on ARK-5. Restored after the old fill was confirmed
+	   clean on ARK-5 across UMD swap, UMD hover, and fake-region changes.
+
+	   The count==1 case is the one exception, and it has its own reason: the
+	   visible range then runs through slot 6, so PSN (original 7) compacts into
+	   6 AND this fill would copy the original PSN into 7 -- a verbatim duplicate
+	   of a VISIBLE category, which vshmain walks as a phantom 8th category and
+	   crashes the boot. There is only one tail slot in that case, so drop the
+	   hidden category's original there instead. */
 	if (top_category_hidden_count == 1) {
 		for (i = 0; i < 8 && out < 8; i++) {
 			if (!hide_top_category(i))
@@ -3795,6 +4096,13 @@ int skip(SceVshItem *item, int location)
 			sceKernelDelayThread(4000);
 		}
 	}
+
+	/* While the inserted-UMD path owns deferred startup, sample input from the
+	   synchronous item walk so a d-pad press still permanently cancels the
+	   later focus worker even though that worker does not exist yet. */
+	if (cl_defer_boot_focus_for_umd && cl_focus_only_pending &&
+	    !boot_focus_thread_started)
+		cancel_pending_snaps_on_dpad("deferred-item-walk");
 
 	/* START_AT_MEMORY_STICK: lazily spawn the show-savedata thread the first time
 	   skip() runs. skip() is called from vshmain's AddVshItem walk, i.e.
@@ -3863,22 +4171,8 @@ int skip(SceVshItem *item, int location)
 		}
 	}
 #endif
-	if (XMBIH_BOOT_ASYNC_ALLOWED && !recovery_return_guard &&
-	    (count_hidden_top_categories_before(5) > 0 || start_at_ms_flag) &&
-	    !boot_focus_thread_started) {
-		SceUID tid;
-		boot_focus_thread_started = 1;
-		tid = xmbih_create_thread("xmbih_boot_focus",
-			boot_focus_thread, 0x18, 0x1000);
-		xlog("FOCUS boot worker create -> %x", (u32)tid);
-		if (tid >= 0) {
-			boot_focus_thread_running = 1;
-			sceKernelStartThread(tid, 0, NULL);
-		} else {
-			boot_focus_thread_running = 0;
-			cl_focus_only_pending = 0;
-		}
-	}
+	if (!(cl_defer_boot_focus_for_umd && cl_focus_only_pending))
+		start_boot_focus_thread_now("item-walk");
 
 	/* START_AT_MEMORY_STICK boot-hide. During the boot pass, force-hide the fixed
 	   Game items that precede Memory Stick (Game Sharing, Saved Data Utility,
@@ -4416,19 +4710,54 @@ static int UmdVideoSelectShiftPatched(void *ctx, int topitem)
 {
 	int adj = adjust_topitem_for_hidden_categories(topitem);
 	int ret;
+	if (cl_focus_only_start_at && cl_focus_only_pending &&
+	    !cancel_pending_snaps_on_dpad("cl-video-select")) {
+		xlog("UMD video select suppressed for CL START_AT ctx=%x native=%d",
+			(u32)ctx, topitem);
+		cl_boot_umd_select_suppressed = 1;
+		note_boot_umd_activity();
+		if (cl_boot_ms_row_registered)
+			start_boot_focus_thread_now("cl-video-select+ms");
+		else
+			xlog("FOCUS boot worker waiting for CL MS row after video select");
+		return 0;
+	}
 	xlog("UMD video select enter ctx=%x native=%d adj=%d fn=%x",
 		(u32)ctx, topitem, adj, (u32)TopcatSelectShiftedFunc);
 	ret = TopcatSelectShiftedFunc(ctx, adj, topitem);
 	note_boot_umd_activity();
+	if (cl_defer_boot_focus_for_umd)
+		start_boot_focus_thread_now("video-select-return");
 	xlog("UMD video select returned %d", ret);
 	return ret;
 }
 
 static int UmdGameSelectShiftPatched(void *ctx, int topitem)
 {
+	/* Both LME and PRO can return 1 from the native Game-UMD select and then
+	   spin through the position callsites below while CL's synthetic rows are
+	   still settling. The return is timing-dependent (PRO has produced both 0
+	   and 1 on hardware), so firmware identity is not a safe discriminator.
+	   START_AT does not want UMD focus anyway: while the one-shot CL boot owner
+	   is pending, leave the UMD row registered but skip only this native focus
+	   request. Normal post-boot insertion is restored when the owner disarms. */
+	if (cl_focus_only_start_at && cl_focus_only_pending &&
+	    !cancel_pending_snaps_on_dpad("cl-game-select")) {
+		xlog("UMD game select suppressed for CL START_AT ctx=%x native=%d",
+			(u32)ctx, topitem);
+		cl_boot_umd_select_suppressed = 1;
+		note_boot_umd_activity();
+		if (cl_boot_ms_row_registered)
+			start_boot_focus_thread_now("cl-game-select+ms");
+		else
+			xlog("FOCUS boot worker waiting for CL MS row after game select");
+		return 0;
+	}
 	if (should_suppress_umd_select_route(topitem)) {
 		xlog("UMD game select suppressed ctx=%x native=%d", (u32)ctx, topitem);
 		note_boot_umd_activity();
+		if (cl_defer_boot_focus_for_umd)
+			start_boot_focus_thread_now("game-select-layout-suppress");
 		return 0;
 	}
 	{
@@ -4438,6 +4767,8 @@ static int UmdGameSelectShiftPatched(void *ctx, int topitem)
 			(u32)ctx, topitem, adj, (u32)TopcatSelectShiftedFunc);
 		ret = TopcatSelectShiftedFunc(ctx, adj, topitem);
 		note_boot_umd_activity();
+		if (cl_defer_boot_focus_for_umd)
+			start_boot_focus_thread_now("game-select-return");
 		xlog("UMD game select returned %d", ret);
 		return ret;
 	}
@@ -4445,13 +4776,22 @@ static int UmdGameSelectShiftPatched(void *ctx, int topitem)
 
 static int UmdTopcatPositionShiftPatched(void *obj, int topitem)
 {
+	static int log_calls;
+	static int last_ret = -999;
 	int adjusted_topitem = adjust_topitem_for_hidden_categories(topitem);
 	int ret;
-	xlog("UMD position enter obj=%x native=%d adj=%d fn=%x", (u32)obj,
-		topitem, adjusted_topitem, (u32)TopcatPositionFunc);
+
 	ret = TopcatPositionFunc(obj, adjusted_topitem);
-	note_boot_umd_activity();
-	xlog("UMD position returned %d", ret);
+	/* This is a hot animation/polling callsite. Logging and fsyncing every read
+	   can itself prevent the animation from settling, so retain only the first
+	   few samples and subsequent state changes. A position read is passive and
+	   must not extend the UMD-mutation quiet timer. */
+	if (log_calls < 8 || ret != last_ret)
+		xlog("UMD position sample=%d obj=%x native=%d adj=%d ret=%d fn=%x",
+			log_calls, (u32)obj, topitem, adjusted_topitem, ret,
+			(u32)TopcatPositionFunc);
+	log_calls++;
+	last_ret = ret;
 	return ret;
 }
 
@@ -4461,19 +4801,38 @@ static int UmdTopcatPositionShiftPatched(void *obj, int topitem)
 static int DiscAssetNeededWrap(void *ctx, int asset)
 {
 	int ret;
-	xlog("UMD asset enter ctx=%x asset=%d fn=%x", (u32)ctx, asset,
-		(u32)DiscAssetNeeded);
+#ifdef XMBIH_LOG
+	/* RATE-LIMITED. This wrap runs PER FRAME while a category is hidden (the
+	   clear+reload churn the blank-ICON0 workaround depends on), and every xlog
+	   is a Memory Stick write. Logging it unthrottled buries the log and slows
+	   the very path being traced. First few only. */
+	static int asset_log_n;
+	int log_this = (asset_log_n < 12);
+	if (log_this) {
+		asset_log_n++;
+		xlog("UMD asset enter ctx=%x asset=%d fn=%x", (u32)ctx, asset,
+			(u32)DiscAssetNeeded);
+	}
+#endif
 	ret = DiscAssetNeeded(ctx, asset);
-	xlog("UMD asset original returned %d", ret);
+#ifdef XMBIH_LOG
+	if (log_this)
+		xlog("UMD asset original returned %d", ret);
+#endif
+	if (cl_defer_boot_focus_for_umd &&
+	    (!cl_boot_umd_select_suppressed || cl_boot_ms_row_registered))
+		start_boot_focus_thread_now("disc-asset");
 	/* Guaranteed PRO synchronous START_AT trigger: these callbacks begin only
 	   after the UMD and Categories Lite rows have both finished registering. */
 	try_pro_sync_umd_start_at(ctx, "asset");
 	if (asset == 2 && top_category_hidden_count > 0 && ret != 0) {
 		if (ClearDiscAsset) {
-			xlog("UMD asset clearing ctx=%x asset=%d fn=%x", (u32)ctx,
-				asset, (u32)ClearDiscAsset);
+#ifdef XMBIH_LOG
+			if (log_this)
+				xlog("UMD asset clearing ctx=%x asset=%d fn=%x",
+					(u32)ctx, asset, (u32)ClearDiscAsset);
+#endif
 			ClearDiscAsset(ctx, asset);
-			xlog("UMD asset clear returned");
 		}
 		note_boot_umd_activity();
 		return 0;
@@ -4497,6 +4856,15 @@ static int RemoveMediaShiftWrap(void *ctx, int topitem, int group)
 	xlog("media remove native returned %d", ret);
 	if (ctx && top_category_hidden_count > 0) {
 		int adj = adjust_topitem_for_hidden_categories(topitem);
+		/* Strike the shifted column too. `adj` is a displayed index handed to a
+		   function whose callers pass native ones, which looks wrong -- but it is
+		   required: after compaction the item lives at the displayed index, and
+		   vshmain's own remover, called with the hardcoded native column, finds
+		   the item only because the tail fill below leaves each original entry at
+		   its own slot. Skipping this call on a "collision" with a visible
+		   category was tried 2026-08-30 and caused Game>Memory Stick to duplicate
+		   on every wake-from-sleep and USB exit: the native removal returned 0
+		   and nothing else struck the item. */
 		if (adj != topitem) {
 			int r2;
 			xlog("media remove shifted calling adj=%d group=%d", adj, group);
@@ -4742,7 +5110,28 @@ void PatchVshMain(u32 text_addr)
 				&categories_lite_saved0, &categories_lite_saved1,
 				&categories_lite_matches);
 			if (!categories_lite_hook) {
-				adrenaline_present = 1;
+				/* An unrecognised prologue owner is NOT proof of Adrenaline.
+				   We already identify the CFW positively at module_start
+				   (g_ark_cfw from the ARK config magic, g_pro_cfw from the HEN
+				   version), and on any of those the answer is simply "no".
+
+				   This inference used to fire whenever inspect_categories_lite_hook
+				   failed -- and that check is a hardcoded signature of Categories
+				   Lite's COMPILED prologue (frame setup + saved-register offsets).
+				   Any CL rebuild that changes that function's stack frame breaks
+				   the match, and XMBIH then decides a native CFW is Adrenaline and
+				   switches the whole item/focus path over. Hardware, PRO 2026-08-30:
+				   a CL rebuild moved its frame from -40 to -80, giving
+				   `g_adrenaline=1 cl_hook=0` on PRO and killing
+				   START_AT_MEMORY_STICK. Gate on the CFW we actually detected, so
+				   a stale signature degrades to "unknown owner" instead of
+				   "wrong firmware". */
+				if (!g_pro_cfw && !g_ark_cfw)
+					adrenaline_present = 1;
+				else
+					xlog("unrecognised prologue owner on native CFW "
+						"(ark=%d pro=%d) -> NOT Adrenaline",
+						g_ark_cfw, g_pro_cfw);
 			} else if (categories_lite_matches == 1 &&
 			           ((categories_lite_saved0 >> 26) == 0x02 ||
 			            (categories_lite_saved0 >> 26) == 0x03)) {
@@ -4779,15 +5168,31 @@ void PatchVshMain(u32 text_addr)
 			categories_lite_hook_active, start_at_ms_flag, g_pro_cfw,
 			umd_medium, pro_sync_umd_start_at);
 	}
-	cl_focus_only_start_at = categories_lite_hook_active &&
-		start_at_ms_flag && !g_ark_cfw;
+	/* NOT gated on Categories Lite. The fault this mode avoids is the NATIVE
+	   Game-UMD select spinning through the position callsites (see
+	   UmdGameSelectShiftPatched) -- which, as the comment there says, is
+	   timing-dependent on both LME and PRO and has nothing to do with CL. CL
+	   presence was simply the condition under which it was first reproduced;
+	   gating on it fixed the CL path and left the CL-off path running the exact
+	   code that crashes. Hardware, 2026-08-28: xmbih.prx works with CL ON and
+	   crashes with CL OFF, same binary, same firmware, a category left of Game
+	   hidden and a UMD inserted -- the CL-off path never armed the suppression.
+	   The real condition is "START_AT is going to move focus anyway", so ask
+	   that instead. (The cl_ prefixes below are historical names.) */
+	cl_focus_only_start_at = start_at_ms_flag && !g_ark_cfw;
+	cl_defer_boot_focus_for_umd = cl_focus_only_start_at &&
+		sceUmdCheckMedium() > 0;
 	if (cl_focus_only_start_at) {
-		/* Do not withhold or asynchronously replay Game rows. PRO commits its
-		   UMD rows later than the general scene-ready signal; the single focus
-		   worker waits for that transaction and then performs START_AT. */
+		/* On non-ARK CFW, do not withhold or asynchronously replay Game rows.
+		   The single focus worker waits for the native media transaction and then
+		   performs START_AT without racing the CFW's UMD/ISO startup. */
 		boot_hide_for_ms = 0;
 		cl_focus_only_pending = 1;
 	}
+	xlog("START_AT mode: cl=%d ark=%d pro=%d focus_only=%d defer_umd=%d boot_hide=%d",
+		categories_lite_hook_active, g_ark_cfw, g_pro_cfw,
+		cl_focus_only_start_at, cl_defer_boot_focus_for_umd,
+		boot_hide_for_ms);
 	g_adrenaline = adrenaline_present;
 	xlog("cfw probe: g_adrenaline=%d cl_hook=%d pro_sync_umd=%d owner=%x cl_base=%x cl_size=%x reloc=%d",
 		g_adrenaline, categories_lite_hook, pro_sync_umd_start_at,
@@ -5121,8 +5526,29 @@ void PatchVshMain(u32 text_addr)
 		xlog("isofs drv=%x funcs=%x", (u32)umddrv,
 			umddrv ? (u32)umddrv->funcs : 0);
 		if (umddrv && umddrv->funcs) {
-			umdIoOpen = umddrv->funcs->IoOpen;
-			umddrv->funcs->IoOpen = umdIoOpenPatched;
+			/* NEVER re-hook a driver we already own. isofs is a KERNEL driver:
+			   it survives a VSH reset, and its IoOpen still points at our
+			   umdIoOpenPatched from the previous VSH session. PatchVshMain runs
+			   again on every vsh_module start, so the naive save-then-replace
+			   below captured OUR OWN function as `umdIoOpen` and then called it
+			   -- unbounded self-recursion on the first /UMD_DATA.BIN open, which
+			   is the very first thing the XMB reads from a disc.
+
+			   That is why this only ever bit on a Reset VSH (Recovery, and
+			   therefore a fake-region change, is one) with a UMD inserted, and
+			   never on a cold boot: cold boot leaves the genuine isofs IoOpen in
+			   place. It needs the plugin to reload at the same address to alias,
+			   which the constant `next=88108934` across boots shows it does.
+			   Hardware: PRO 2026-08-30. */
+			if (umddrv->funcs->IoOpen == umdIoOpenPatched) {
+				xlog("isofs already hooked by a previous VSH session "
+					"-- keeping saved next=%x, not re-hooking",
+					(u32)umdIoOpen);
+			} else {
+				umdIoOpen = umddrv->funcs->IoOpen;
+				umddrv->funcs->IoOpen = umdIoOpenPatched;
+				xlog("isofs hooked: saved next=%x", (u32)umdIoOpen);
+			}
 		}
 	}
 
@@ -5161,11 +5587,11 @@ void PatchVshMain(u32 text_addr)
 			sceKernelStartThread(tid, 0, NULL);
 	}
 
-	xlog("PatchVshMain: RETURNING to vsh_module start");
+	xlog("PatchVshMain: RETURNING to vsh_module start (umd io calls=%d blocked=%d)",
+		umd_io_calls, umd_io_blocked);
 }
 
 static void write_recovery_return_marker(void);
-static void write_xmbih_state(int game_disp);
 
 int OnModuleStart(SceModule2 *mod)
 {
@@ -5185,10 +5611,6 @@ int OnModuleStart(SceModule2 *mod)
 	if(strcmp(modname, "Game_Categories_Light") == 0) {
 		categories_lite_text_addr = text_addr;
 		categories_lite_text_size = mod->text_size;
-		/* PRO can effectively start the two VSH PRXs in either order. If
-		   XMBIH came first, CL's module_start has just purged the previous
-		   boot's marker; republish our already-resolved current layout now. */
-		write_xmbih_state(adjust_topitem_for_hidden_categories(5));
 		xlog("Categories Lite range: base=%x size=%x end=%x",
 			categories_lite_text_addr, categories_lite_text_size,
 			categories_lite_text_addr + categories_lite_text_size);
@@ -5246,32 +5668,50 @@ static void clear_xmbih_state(void)
 	sceIoRemove(state_path);
 }
 
-static void write_xmbih_state(int game_disp)
-{
-	char buf[32];
-	int n = 0;
-	SceUID fd;
-
-	set_state_path();
-	sceIoRemove(state_path);
-	strcpy(buf, "GAME_TOPITEM=");
-	n = strlen(buf);
-	buf[n++] = (char)('0' + (game_disp < 0 || game_disp > 9 ? 5 : game_disp));
-	buf[n++] = '\n';
-
-	fd = sceIoOpen(state_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-	if (fd < 0)
-		return;
-	sceIoWrite(fd, buf, n);
-	sceIoClose(fd);
-}
 
 /* One-shot Recovery -> restarted-VSH handoff. The marker is written only when
    LME's Recovery module starts, then consumed and removed by the very next
    XMBIH instance. Do not compare system time across the restart: LME resets
-   sceKernelGetSystemTimeLow() while replacing the VSH. */
+   sceKernelGetSystemTimeLow() while replacing the VSH.
+
+   The Recovery module starts for TWO unrelated reasons, and only one of them
+   must suppress START_AT:
+
+     (a) a failed game launch -- LME restarts vshmain and then puts its error
+         dialog on the fresh scene, where none of the in-session modal markers
+         (ctx+0xE74 &c.) are set yet, so xmb_interactive() cannot see it. Our
+         boot workers would drive the XMB behind that dialog and eat its input.
+
+     (b) the user opened the Recovery MENU from the VSH menu and exited it,
+         which also restarts vshmain -- but lands on an ordinary XMB with no
+         dialog. Blocking here is pure loss: it is exactly the FAKE REGION
+         workflow (region lives in Recovery > Configuration), so every region
+         change silently killed START_AT_MEMORY_STICK for that boot.
+
+   The old marker could not tell them apart and assumed (a). Record the cause
+   in the marker instead: at the moment Recovery starts, the OUTGOING session's
+   ctx+0xE74 is still 1 when a game launch is in flight (the launch teardown
+   sets it) and 0 when the user is just sitting in the XMB. Guard only for (a)
+   -- and for an unreadable/unknown state, which stays conservative. */
 #define RECOVERY_RETURN_MAGIC 0x584D4252u  /* "XMBR" */
+/* data[2] of the marker. Ordered so 0 (an old 8-byte marker, or a short read)
+   means "unknown" and still guards. */
+#define RECOVERY_CAUSE_UNKNOWN     0
+#define RECOVERY_CAUSE_GAME_LAUNCH 1
+#define RECOVERY_CAUSE_IDLE_XMB    2
 static char recovery_return_path[128];
+
+/* Why is Recovery starting? Sampled in the outgoing VSH session, where the
+   game-launch context byte is still valid. */
+static u32 recovery_return_cause(void)
+{
+	u32 ctx = scene_ctx;
+
+	if (!ctx)
+		return RECOVERY_CAUSE_UNKNOWN;
+	return *(unsigned char *)((char *)ctx + 0xE74) ?
+		RECOVERY_CAUSE_GAME_LAUNCH : RECOVERY_CAUSE_IDLE_XMB;
+}
 
 static void set_recovery_return_path(void)
 {
@@ -5285,13 +5725,18 @@ static void set_recovery_return_path(void)
 
 static void write_recovery_return_marker(void)
 {
-	u32 data[2];
+	u32 data[4];
 	SceUID fd;
 	char dev[5];
+	u32 ctx = scene_ctx;
 
 	set_recovery_return_path();
 	data[0] = RECOVERY_RETURN_MAGIC;
 	data[1] = sceKernelGetSystemTimeLow();
+	data[2] = recovery_return_cause();
+	/* Diagnostic only: the raw scene bytes the cause was derived from, so a
+	   device log says why a Recovery return did or did not guard. */
+	data[3] = ctx ? *(u32 *)((char *)ctx + 0x14C) : 0;
 	fd = sceIoOpen(recovery_return_path,
 		PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
 	if (fd < 0) {
@@ -5308,26 +5753,78 @@ static void write_recovery_return_marker(void)
 	dev[3] = recovery_return_path[3];
 	dev[4] = 0;
 	sceIoSync(dev, 0);
-	xlog("FOCUS Recovery handoff written stamp=%x", data[1]);
+	xlog("FOCUS Recovery handoff written stamp=%x cause=%d ctx=%x fg14c=%x",
+		data[1], (int)data[2], ctx, data[3]);
 }
 
 static int consume_recovery_return_marker(void)
 {
-	u32 data[2];
+	u32 data[4];
 	SceUID fd;
-	int got;
+	int got, removed;
+	u32 cause;
 
 	set_recovery_return_path();
+	memset(data, 0, sizeof(data));
 	fd = sceIoOpen(recovery_return_path, PSP_O_RDONLY, 0);
 	if (fd < 0)
 		return 0;
 	got = sceIoRead(fd, data, sizeof(data));
 	sceIoClose(fd);
-	sceIoRemove(recovery_return_path);       /* one-shot even if malformed */
-	if (got != (int)sizeof(data) || data[0] != RECOVERY_RETURN_MAGIC)
+	removed = sceIoRemove(recovery_return_path); /* one-shot even if malformed */
+	if (removed < 0) {
+		/* A marker that cannot be deleted would guard EVERY later boot, which
+		   looks exactly like "START_AT stayed broken across VSH resets". Blank
+		   it instead: a zero-length/zeroed file fails the magic check below. */
+		SceUID z = sceIoOpen(recovery_return_path,
+			PSP_O_WRONLY | PSP_O_TRUNC, 0777);
+		if (z >= 0)
+			sceIoClose(z);
+		xlog("FOCUS Recovery handoff remove failed=%x (blanked=%d)",
+			(u32)removed, (int)(z >= 0));
+	}
+	if (got < (int)(2 * sizeof(u32)) || data[0] != RECOVERY_RETURN_MAGIC)
 		return 0;
-	xlog("FOCUS Recovery handoff consumed stamp=%x (one-shot)", data[1]);
+	/* Pre-cause markers are 8 bytes; data[] was zeroed, so they read as
+	   RECOVERY_CAUSE_UNKNOWN and still guard. */
+	cause = data[2];
+	xlog("FOCUS Recovery handoff consumed stamp=%x cause=%d fg14c=%x (one-shot)",
+		data[1], (int)cause, data[3]);
+	if (cause == RECOVERY_CAUSE_IDLE_XMB) {
+		xlog("FOCUS Recovery return guard SKIPPED: menu return, no launch in flight");
+		return 0;
+	}
 	return 1;
+}
+
+/* XMBIH had no module_stop. On a VSH reset PRO tears vsh_module down while our
+   workers are mid-poll on scene_ctx and on vshmain function pointers, which is a
+   use-after-free by construction. Signal them, give them a moment to unwind, and
+   release the callbacks.
+
+   This is best-effort on purpose: the comment on the Recovery handoff notes that
+   LME kills the old VSH WITHOUT calling module_stop, so the g_shutting_down
+   checks in the workers are the real protection and this is the clean path when
+   the CFW does give us one. */
+int module_stop(SceSize args, void *argp)
+{
+	(void)args; (void)argp;
+
+	g_shutting_down = 1;
+	xlog("module_stop: shutting down workers");
+
+	/* Let the poll loops observe the flag and return. They sleep in tens of
+	   milliseconds, so this covers a full iteration of the slowest. */
+	sceKernelDelayThread(300000);
+
+	if (power_callback_uid >= 0) {
+		scePowerUnregisterCallback(0);
+		sceKernelDeleteCallback(power_callback_uid);
+		power_callback_uid = -1;
+	}
+
+	xlog("module_stop: done");
+	return 0;
 }
 
 int module_start(SceSize args, void *argp)
@@ -5381,6 +5878,13 @@ int module_start(SceSize args, void *argp)
 		}
 	}
 #endif
+
+	/* The xmbih.state handshake is gone: Categories Lite detects our patch by
+	   reading vshmain directly again (vshitem.c xmbih_is_active), which needs no
+	   file and cannot depend on which VSH plugin loads first. Delete any marker
+	   left behind by the version that did publish one, so it stops showing up on
+	   the Memory Stick. Harmless when there is nothing to remove. */
+	clear_xmbih_state();
 
 	devkit = sceKernelDevkitVersion();
 	xlog("devkit=%x (660=%x 661=%x)", devkit, FW(0x660), FW(0x661));
@@ -5615,7 +6119,6 @@ int module_start(SceSize args, void *argp)
 			
 		default:
 			xlog("UNSUPPORTED devkit=%x -> module_start returns -1", devkit);
-			clear_xmbih_state();   /* we patch nothing: CL must not shift */
 			return -1;
 	}
 	xlog("offsets ok: patch0=%x patch1=%x topcat=%x",
@@ -5637,14 +6140,12 @@ int module_start(SceSize args, void *argp)
 
 	if (!set[55]) {
 		xlog("USE_PLUGIN=0 -> inert, no vshmain patching");
-		clear_xmbih_state();   /* we patch nothing: CL must not shift */
 		return 0;
 	}
 
 	xlog("registering start-module handler");
 	previous = sctrlHENSetStartModuleHandler(OnModuleStart);
-	write_xmbih_state(adjust_topitem_for_hidden_categories(5));
-	xlog("handler registered, state=%s game_topitem=%d", state_path,
+	xlog("handler registered, game_topitem=%d",
 		adjust_topitem_for_hidden_categories(5));
 
 
