@@ -4350,6 +4350,24 @@ static int is_ark_custom_item(const char *text)
    Returns nonzero when the user has set that item to 1 (hide). */
 static int is_ark_item_hidden(const char *text)
 {
+	/* HIDE_ALL_EXTRAS is defined as the exact equivalent of setting every
+	   [Extras] key to 1, so it must take ARK's injected CFW items with it.
+	   Without this only the five stock Sony entries above were dropped and the
+	   Extras column survived populated purely by CFW items -- the opposite of
+	   what the setting says. set[1] is read here rather than OR'd per item so
+	   it also covers xmbmsgtop_custom_app and xmbmsgtop_150_reboot, which have
+	   no [Extras] key of their own; this function is only ever reached for
+	   is_ark_custom_item() names, so the column ends up genuinely empty.
+
+	   =1 and =2 behave identically: module_start clamps 2 to 1 before any of
+	   this runs, and neither value counts Extras as a hidden top category
+	   (see top_category_requested_hidden case 1).
+
+	   Like a per-item 1, this beats MOVE_ARK_EXTRAS -- a hidden item is removed,
+	   never relocated -- which is what "everything marked 1" means. */
+	if (set[1])
+		return 1;
+
 	if (!strcmp(text, "xmbmsgtop_sysconf_configuration"))
 		return set[59];
 	if (!strcmp(text, "xmbmsgtop_sysconf_plugins"))

@@ -7,7 +7,9 @@ XMB Item Hider (aka XrossMediaBar™ Item Hider) plugin for PSP. Upgraded to inc
 Tested on:
 - ARK-4
 - ARK-5
-- Epinephrine (Adrenaline)
+- Epinephrine (Adrenaline) 7 & 8
+- PRO
+- LME
 
 ## Installation:
 1\. Download & Extract the `.zip` from [the latest Release](https://github.com/wad11656/XMB-Item-Hider-PSP/releases/latest)<br>
