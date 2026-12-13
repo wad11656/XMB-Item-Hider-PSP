@@ -1,0 +1,74 @@
+Definições do XMB Item Hider
+Geral
+Definições
+Extras
+Fotografia
+Música
+Vídeo
+Jogo
+Rede
+PlayStation®Network
+Desligado
+Ligado
+Mostrar
+Ocultar
+Ocultar itens
+Ocultar categoria
+Ativar plugin
+Mover itens do ARK
+Iniciar no Memory Stick™
+Todas as categorias
+Atualização do sistema
+Ligação USB
+Definições de vídeo
+Definições de fotografia
+Definições do sistema
+Definições de tema
+Definições de data e hora
+Definições de poupança de energia
+Definições de Bluetooth®
+Definições de ecrã
+Definições de som
+Definições de segurança
+Definições de canais RSS
+Definições de rede
+1Seg
+T-DMB
+Reader
+Banda desenhada digital
+X-Radar Portable
+Definições do firmware personalizado
+Gestor de plugins
+Iniciador personalizado
+Câmara
+Memory Stick™
+Armazenamento do sistema
+Music Unlimited
+SensMe™ channels
+Partilha de jogos
+Atualização PSP™ (UMD)
+Dados guardados (Memory Stick™)
+Dados guardados (armazenamento do sistema)
+Retomar jogo
+Manuais de instruções online
+LocationFree™ Player
+Skype™
+Remote Play
+Rádio na Internet
+Canal RSS
+Navegador de Internet
+Pesquisa na Internet
+PlayStation®Spot
+Go!Messenger
+Registo / Gestão de conta
+PlayStation®Store
+Quadro de informações
+L/R: categoria   ↑↓: selecionar   ←→: alterar
+Guardar e sair
+Cancelar
+Definições guardadas.
+Reiniciar o XMB agora para aplicar as alterações?
+Reiniciar agora
+Mais tarde
+Não foi possível guardar xmbih.ini.
+OK

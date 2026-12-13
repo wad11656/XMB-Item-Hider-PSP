@@ -161,7 +161,7 @@ static void disarm_pro_sync_umd_start_at(const char *reason)
 #ifdef XMBIH_CHAIN_PROBE
 /* Production-timing hook probe: unlike XMBIH_LOG this writes exactly once and
    adds no logging to the item/UMD/focus paths whose timing we are measuring. */
-static char chainlog_path[64];
+static char chainlog_path[128];
 
 static int chainlog_hex(char *out, u32 value)
 {
@@ -324,6 +324,7 @@ static void note_programmatic_cursor_move(void)
 #include <stdarg.h>
 #include "minGlue.h"
 #include "minIni.h"
+#include "menu.h"
 
 
 PSP_MODULE_INFO("XMBIH", 0x0007, 1, 3);
@@ -342,7 +343,7 @@ PSP_MODULE_INFO("XMBIH", 0x0007, 1, 3);
 #ifndef XMBIH_BUILD_TAG
 #define XMBIH_BUILD_TAG "oldtail-restored"
 #endif
-static char xlog_path[64];
+static char xlog_path[128];
 
 static int xlog_num(char *out, u32 v, int base, int sgn)
 {
@@ -4320,12 +4321,15 @@ static int adjust_topitem_for_hidden_categories(int topitem)
 
 static int need_network_icon_prime(void)
 {
-	/* The lazy prime is required in two known layouts:
+	/* The lazy prime is required in three known layouts:
 	   1. Network shifts left because something before it is hidden.
 	   2. PSN is the only hidden top category. Network stays at slot 6 there,
-	      but Remote Play still comes up blank until the column is scrolled. */
+	      but Remote Play still comes up blank until the column is scrolled.
+	   3. Network itself is hidden: Settings > Theme Settings comes up blank
+	      until it is scrolled off screen and back. Same symptom, same cure --
+	      the prime only ever loads an icon the XMB is about to draw blank. */
 	if (hide_top_category(6))
-		return 0;
+		return 1;
 
 	if (count_hidden_top_categories_before(6) > 0)
 		return 1;
@@ -5611,6 +5615,11 @@ void PatchVshMain(u32 text_addr)
 
 static void write_recovery_return_marker(void);
 
+/* USE_PLUGIN = 0: nothing is patched, but the start-module handler is still
+   registered so the on-screen menu can find vsh_module's import stubs -- the
+   menu is how a user turns the plugin back on without a PC. */
+static int g_plugin_inert = 0;
+
 int OnModuleStart(SceModule2 *mod)
 {
 	/* Chain to `previous` FIRST. ARK-5's xmbctrl registers later than
@@ -5624,6 +5633,10 @@ int OnModuleStart(SceModule2 *mod)
 
 	char *modname = mod->modname;
 	u32 text_addr = mod->text_addr;
+
+	menu_note_module(modname, mod->stub_top, mod->stub_size);
+	if (g_plugin_inert)
+		return ret;
 
 	xlog("mod: %s text=%x", modname, text_addr);
 	if(strcmp(modname, "Game_Categories_Light") == 0) {
@@ -5668,7 +5681,7 @@ int OnModuleStart(SceModule2 *mod)
    desync from us again. Written in module_start, which the boot log confirms
    completes before vsh_module starts and therefore before CL's first
    get_item_location(). */
-static char state_path[64];
+static char state_path[128];
 
 static void set_state_path(void)
 {
@@ -5830,6 +5843,8 @@ int module_stop(SceSize args, void *argp)
 
 	g_shutting_down = 1;
 	xlog("module_stop: shutting down workers");
+	/* Put vsh_module's/paf's import stubs back before vsh_module goes away. */
+	menu_shutdown();
 
 	/* Let the poll loops observe the flag and return. They sleep in tens of
 	   milliseconds, so this covers a full iteration of the slowest. */
@@ -5845,12 +5860,69 @@ int module_stop(SceSize args, void *argp)
 	return 0;
 }
 
+/* Used by menu.c: may the settings menu open right now? Not while a game is
+   launching (the same ctx+0xE74 byte xmb_interactive() checks) or the module
+   is going away. */
+int xmbih_menu_allowed(void)
+{
+	if (g_shutting_down)
+		return 0;
+	if (scene_ctx && *(unsigned char *)((char *)scene_ctx + 0xE74))
+		return 0;
+	return 1;
+}
+
+int xmbih_shutting_down(void)
+{
+	return g_shutting_down;
+}
+
+static int ini_file_exists(const char *path)
+{
+	SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0);
+
+	if (fd < 0)
+		return 0;
+	sceIoClose(fd);
+	return 1;
+}
+
+/* xmbih.ini lives next to xmbih.prx; if there is none there, use
+   <device>:/SEPLUGINS/xmbih.ini on the device the prx was loaded from. When
+   neither exists the prx-adjacent path is kept, so the on-screen menu creates
+   the file there. */
+static void resolve_ini_path(const char *prx_path)
+{
+	char alt[32];
+	char *slash;
+	int i;
+
+	for (i = 0; prx_path[i] && i < (int)sizeof(ini_path) - 10; i++)
+		ini_path[i] = prx_path[i];
+	ini_path[i] = 0;
+	slash = strrchr(ini_path, '/');
+	if (slash)
+		slash[1] = 0;
+	strcpy(ini_path + strlen(ini_path), "xmbih.ini");
+
+	if (ini_file_exists(ini_path))
+		return;
+
+	for (i = 0; prx_path[i] && prx_path[i] != ':' && i < 8; i++)
+		alt[i] = prx_path[i];
+	if (prx_path[i] != ':')
+		return;
+	alt[i] = 0;
+	strcpy(alt + i, ":/SEPLUGINS/xmbih.ini");
+	if (ini_file_exists(alt))
+		strcpy(ini_path, alt);
+}
+
 int module_start(SceSize args, void *argp)
 {
 	/* Make ini Path */
-	strcpy(ini_path, argp);
-	strrchr(ini_path, '/')[1] = 0;
-	strcpy(ini_path + strlen(ini_path), "xmbih.ini");
+	resolve_ini_path(argp);
+	menu_set_prx_path(argp);
 
 #ifdef XMBIH_CHAIN_PROBE
 	strcpy(chainlog_path, ini_path);
@@ -6156,8 +6228,20 @@ int module_start(SceSize args, void *argp)
 	xlog("hidden_count=%d -> game_disp=%d (CL must agree)",
 		top_category_hidden_count, adjust_topitem_for_hidden_categories(5));
 
+	/* On-screen settings menu (L + R + START). Runs whether or not the plugin
+	   is enabled, so USE_PLUGIN can be switched back on from the XMB. */
+	{
+		SceUID tid = xmbih_create_thread("xmbih_menu", menu_thread,
+			0x12, 0x2000);
+		xlog("menu thread create -> %x", (u32)tid);
+		if (tid >= 0)
+			sceKernelStartThread(tid, 0, NULL);
+	}
+
 	if (!set[55]) {
-		xlog("USE_PLUGIN=0 -> inert, no vshmain patching");
+		xlog("USE_PLUGIN=0 -> inert, no vshmain patching (menu only)");
+		g_plugin_inert = 1;
+		previous = sctrlHENSetStartModuleHandler(OnModuleStart);
 		return 0;
 	}
 

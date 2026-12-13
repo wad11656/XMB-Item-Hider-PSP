@@ -1,0 +1,74 @@
+XMB Item Hider Settings
+Global
+Settings
+Extras
+Photo
+Music
+Video
+Game
+Network
+PlayStation®Network
+Off
+On
+Show
+Hide
+Hide Items
+Hide Category
+Enable Plugin
+Move ARK Extras
+Start at Memory Stick™
+All Categories
+System Update
+USB Connection
+Video Settings
+Photo Settings
+System Settings
+Theme Settings
+Date & Time Settings
+Power Save Settings
+Bluetooth® Settings
+Display Settings
+Sound Settings
+Security Settings
+RSS Channel Settings
+Network Settings
+1Seg
+T-DMB
+Reader
+Digital Comics
+X-Radar Portable
+Custom Firmware Settings
+Plugins Manager
+Custom Launcher
+Camera
+Memory Stick™
+System Storage
+Music Unlimited
+SensMe™ channels
+Game Sharing
+PSP™ Update (UMD)
+Saved Data Utility (Memory Stick™)
+Saved Data Utility (System Storage)
+Resume Game
+Online Instruction Manuals
+LocationFree™ Player
+Skype™
+Remote Play
+Internet Radio
+RSS Channel
+Internet Browser
+Internet Search
+PlayStation®Spot
+Go!Messenger
+Sign Up / Account Management
+PlayStation®Store
+Information Board
+L/R: Category   ↑↓: Select   ←→: Change
+Save & Exit
+Cancel
+Settings saved.
+Restart the XMB now to apply the changes?
+Restart Now
+Later
+Could not save xmbih.ini.
+OK

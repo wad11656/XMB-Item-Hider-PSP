@@ -1,0 +1,74 @@
+Impostazioni di XMB Item Hider
+Generale
+Impostazioni
+Extra
+Foto
+Musica
+Video
+Gioco
+Rete
+PlayStation®Network
+Disattivato
+Attivato
+Mostra
+Nascondi
+Nascondi elementi
+Nascondi categoria
+Attiva plugin
+Sposta elementi ARK
+Avvia su Memory Stick™
+Tutte le categorie
+Aggiornamento sistema
+Connessione USB
+Impostazioni video
+Impostazioni foto
+Impostazioni di sistema
+Impostazioni tema
+Impostazioni data e ora
+Impostazioni risparmio energia
+Impostazioni Bluetooth®
+Impostazioni schermo
+Impostazioni audio
+Impostazioni di protezione
+Impostazioni canali RSS
+Impostazioni di rete
+1Seg
+T-DMB
+Reader
+Fumetti digitali
+X-Radar Portable
+Impostazioni firmware personalizzato
+Gestione plugin
+Launcher personalizzato
+Fotocamera
+Memory Stick™
+Memoria di sistema
+Music Unlimited
+SensMe™ channels
+Condivisione giochi
+Aggiornamento PSP™ (UMD)
+Dati salvati (Memory Stick™)
+Dati salvati (memoria di sistema)
+Riprendi gioco
+Manuali di istruzioni online
+LocationFree™ Player
+Skype™
+Remote Play
+Radio Internet
+Canale RSS
+Browser Internet
+Ricerca Internet
+PlayStation®Spot
+Go!Messenger
+Registrazione / Gestione account
+PlayStation®Store
+Bacheca informazioni
+L/R: categoria   ↑↓: seleziona   ←→: cambia
+Salva ed esci
+Annulla
+Impostazioni salvate.
+Riavviare ora l'XMB per applicare le modifiche?
+Riavvia ora
+Più tardi
+Impossibile salvare xmbih.ini.
+OK

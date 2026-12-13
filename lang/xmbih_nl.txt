@@ -1,0 +1,74 @@
+XMB Item Hider-instellingen
+Algemeen
+Instellingen
+Extra's
+Foto
+Muziek
+Video
+Game
+Netwerk
+PlayStation®Network
+Uit
+Aan
+Tonen
+Verbergen
+Items verbergen
+Categorie verbergen
+Plug-in inschakelen
+ARK-items verplaatsen
+Starten bij Memory Stick™
+Alle categorieën
+Systeemupdate
+USB-verbinding
+Video-instellingen
+Foto-instellingen
+Systeeminstellingen
+Thema-instellingen
+Datum- en tijdinstellingen
+Energiebesparingsinstellingen
+Bluetooth®-instellingen
+Scherminstellingen
+Geluidsinstellingen
+Beveiligingsinstellingen
+RSS-kanaalinstellingen
+Netwerkinstellingen
+1Seg
+T-DMB
+Reader
+Digitale strips
+X-Radar Portable
+Custom firmware-instellingen
+Plug-inbeheer
+Eigen launcher
+Camera
+Memory Stick™
+Systeemopslag
+Music Unlimited
+SensMe™ channels
+Game delen
+PSP™-update (UMD)
+Opgeslagen gegevens (Memory Stick™)
+Opgeslagen gegevens (systeemopslag)
+Game hervatten
+Online handleidingen
+LocationFree™ Player
+Skype™
+Remote Play
+Internetradio
+RSS-kanaal
+Internetbrowser
+Zoeken op internet
+PlayStation®Spot
+Go!Messenger
+Aanmelden / Accountbeheer
+PlayStation®Store
+Informatiebord
+L/R: categorie   ↑↓: selecteren   ←→: wijzigen
+Opslaan en sluiten
+Annuleren
+Instellingen opgeslagen.
+XMB nu herstarten om de wijzigingen toe te passen?
+Nu herstarten
+Later
+Kan xmbih.ini niet opslaan.
+OK

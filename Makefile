@@ -1,5 +1,5 @@
 TARGET = xmbih
-OBJS = main.o minIni.o
+OBJS = main.o minIni.o menu.o
 
 MININI_DEFINES = -DNDEBUG -DINI_READONLY -DINI_FILETYPE=SceUID -DPORTABLE_STRNICMP -DINI_NOFLOAT
 
@@ -22,10 +22,20 @@ LIBDIR = lib
 # (.MIPS.abiflags assigns itself an LMA that collides with .text).
 LDFLAGS = -nodefaultlibs -Wl,-T,discard.ld
 
-LIBS = -Llib -lpspsystemctrl_user -lpspkubridge -lpspvshctrl -lpspsystemctrl_kernel -lpspumd -lpsppower -lpspusb -lpspctrl -lpspuser -lpspmodinfo -lgcc
+LIBS = -Llib -lpspsystemctrl_user -lpspkubridge -lpspvshctrl -lpspsystemctrl_kernel -lpspumd -lpspdisplay -lpspreg -lpspvshbridge -lpsppower -lpspusb -lpspctrl -lpspuser -lpspmodinfo -lgcc
 
 PSPSDK = $(shell psp-config --pspsdk-path)
 include $(PSPSDK)/lib/build_prx.mak
+
+menu.o: menu.c menu.h menu_data.h
+
+# Regenerate menu_data.h (built-in English + fallback font) after editing
+# lang/xmbih_en.txt; it also checks every translation's line count.
+# Needs python3; fetches GNU Unifont into tools/cache/ on first use. The
+# header is committed, so a normal build does not need python.
+.PHONY: menu-data
+menu-data:
+	python3 tools/gen_menu_data.py
 
 # Drop a copy of the built PRX into release/ so it's the single canonical
 # location for the ready-to-flash binary (and the one .prx that's tracked

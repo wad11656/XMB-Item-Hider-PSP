@@ -1,0 +1,74 @@
+XMB Item Hider 設定
+一般
+設定
+額外功能
+相片
+音樂
+影片
+遊戲
+網路
+PlayStation®Network
+關
+開
+顯示
+隱藏
+隱藏項目
+隱藏類別
+啟用外掛程式
+移動 ARK 項目
+從 Memory Stick™ 開始
+所有類別
+系統更新
+USB連接
+影像設定
+相片設定
+主機設定
+主題設定
+日期與時間設定
+省電設定
+Bluetooth®設定
+螢幕設定
+聲音設定
+安全設定
+RSS頻道設定
+網路設定
+1Seg
+T-DMB
+Reader
+數位漫畫
+X-Radar Portable
+自訂韌體設定
+外掛程式管理員
+自訂啟動器
+相機
+Memory Stick™
+系統儲存空間
+Music Unlimited
+SensMe™ channels
+遊戲分享
+PSP™更新 (UMD)
+儲存資料管理 (Memory Stick™)
+儲存資料管理 (系統儲存空間)
+繼續遊戲
+線上使用說明書
+LocationFree™ Player
+Skype™
+遙控遊玩
+網路廣播
+RSS頻道
+網際網路瀏覽器
+網際網路搜尋
+PlayStation®Spot
+Go!Messenger
+註冊 / 帳號管理
+PlayStation®Store
+資訊看板
+L/R:類別   ↑↓:選擇   ←→:變更
+儲存並結束
+取消
+設定已儲存。
+要立即重新啟動XMB以套用變更嗎?
+立即重新啟動
+稍後
+無法儲存xmbih.ini。
+確定

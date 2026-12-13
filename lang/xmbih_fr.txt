@@ -1,0 +1,74 @@
+Paramètres de XMB Item Hider
+Général
+Paramètres
+Extras
+Photo
+Musique
+Vidéo
+Jeu
+Réseau
+PlayStation®Network
+Désactivé
+Activé
+Afficher
+Masquer
+Masquer les éléments
+Masquer la catégorie
+Activer le plugin
+Déplacer les éléments ARK
+Démarrer sur Memory Stick™
+Toutes les catégories
+Mise à jour du système
+Connexion USB
+Paramètres vidéo
+Paramètres photo
+Paramètres système
+Paramètres de thème
+Paramètres de date et d'heure
+Paramètres d'économie d'énergie
+Paramètres Bluetooth®
+Paramètres d'affichage
+Paramètres du son
+Paramètres de sécurité
+Paramètres des canaux RSS
+Paramètres réseau
+1Seg
+T-DMB
+Reader
+Bandes dessinées numériques
+X-Radar Portable
+Paramètres du firmware personnalisé
+Gestionnaire de plugins
+Lanceur personnalisé
+Caméra
+Memory Stick™
+Mémoire système
+Music Unlimited
+SensMe™ channels
+Partage de jeu
+Mise à jour PSP™ (UMD)
+Données sauvegardées (Memory Stick™)
+Données sauvegardées (mémoire système)
+Reprendre le jeu
+Modes d'emploi en ligne
+LocationFree™ Player
+Skype™
+Remote Play
+Radio Internet
+Canal RSS
+Navigateur Internet
+Recherche Internet
+PlayStation®Spot
+Go!Messenger
+Inscription / Gestion de compte
+PlayStation®Store
+Panneau d'informations
+L/R : catégorie   ↑↓ : choisir   ←→ : modifier
+Enregistrer et quitter
+Annuler
+Paramètres enregistrés.
+Redémarrer le XMB maintenant pour appliquer les modifications ?
+Redémarrer
+Plus tard
+Impossible d'enregistrer xmbih.ini.
+OK
