@@ -3893,6 +3893,14 @@ static int hide_top_category(int index)
 	return top_category_requested_hidden(index);
 }
 
+/* HIDE_ALL_SETTINGS=2: Settings stays a column but is drawn blank (no icon,
+   no label) and all its items are hidden. Not a hidden category: it is not
+   counted, and nothing after it shifts. HIDE_ALL=2 already blanks it. */
+static int settings_blanked(void)
+{
+	return set[0] == 2 && set[54] != 2;
+}
+
 
 static int get_top_category_hidden_count(void)
 {
@@ -3969,12 +3977,23 @@ static void PatchTopCategories(u32 text_addr)
 	int out = 0;
 	int changed = 0;
 
-	if (top_category_hidden_count <= 0) {
+	if (top_category_hidden_count <= 0 && !settings_blanked()) {
 		return;
 	}
 
 	table = find_top_category_table(text_addr);
 	if (!table) {
+		return;
+	}
+
+	/* HIDE_ALL_SETTINGS=2: Settings can't be removed (see the count trim), so
+	   blank its icon and label in place. The column stays -- navigable, empty,
+	   invisible -- and nothing shifts. Settings is never compacted away, so
+	   the blanked entry is carried to slot 0 by the filter below. */
+	if (settings_blanked())
+		memset(&table[0], 0, sizeof(table[0]));
+
+	if (top_category_hidden_count <= 0) {
 		return;
 	}
 
@@ -4068,11 +4087,22 @@ static void PatchTopCategories(u32 text_addr)
 			out++;
 		}
 	} else {
+		/* HIDE_ALL=2 is the exception: every slot is in the tail, and the
+		   count trim never fires (Settings is among the hidden, see
+		   AdjustTopCategoryCountAndGetCount), so copying the originals back
+		   would redraw all eight columns unchanged -- HIDE_ALL=2 looked exactly
+		   like 1 from 4390a4a on. Blank the visible table there, as 5ae4977
+		   did, and keep the meta arrays for the original-index lookups. */
+		int blank = set[54] == 2;
+
 		while (out < 8) {
 			filtered_meta0[out] = meta0[out];
 			filtered_meta1[out] = meta1[out];
 			filtered_meta2[out] = meta2[out];
-			memcpy(&filtered[out], &table[out], sizeof(filtered[out]));
+			if (blank)
+				memset(&filtered[out], 0, sizeof(filtered[out]));
+			else
+				memcpy(&filtered[out], &table[out], sizeof(filtered[out]));
 			out++;
 		}
 	}
@@ -4471,6 +4501,11 @@ static int remap_ark_topitem(const char *text, int incoming_topitem, int *out_to
 	 */
 	if (move_extra_items_mode() && is_settings_bound_ark_item(text)) {
 		if (!hide_top_category(0)) {
+			/* Once moved they are Settings items, so HIDE_ALL_SETTINGS (1 or
+			   2) hides them with the rest. Dropped like a per-item hide;
+			   MOVE_ARK_EXTRAS=0 keeps them in Extras instead. */
+			if (set[0])
+				return 0;
 			*out_topitem = adjust_topitem_for_hidden_categories(0);
 			return 1;
 		}

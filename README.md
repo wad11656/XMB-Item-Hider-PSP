@@ -26,7 +26,7 @@ Tested on:
 
 ## On-Screen Settings Menu
 
-Hold **`L` + `R` + `START`** on the XMB for ~1 second to change your setings. (You can change this button combo under `[Global]` in the `xmbih.ini`.)
+Hold **`L` + `R` + `START`** on the XMB for ~1 second to change your settings. (You can change this button combo under `[Global]` in the `xmbih.ini`.)
 
 #### <ins>Translations:</ins>
 The menu follows the PSP's system language (`System Settings` > `Language`). Translations are `.txt` files that the plugin can find in any of the following 4 locations:
@@ -56,9 +56,10 @@ On ARK CFW, the `Extras` category holds three injected items: `Custom Firmware S
 ## Known Bugs/Limitations:
 - You must use the below custom build of `Game Categories Lite` to retain `Game Categories Lite` functionality when XMB categories left of `Game` are hidden through `XMB Item Hider`: 
   - <a href="https://github.com/wad11656/game-categories-lite/releases/latest" target="_blank">@wad11656/game-categories-lite</a> (bundled with the <a href="https://github.com/wad11656/XMB-Item-Hider-PSP/releases/latest" target="_blank">latest Release</a>)
-- You can't completely hide the `Settings` or `Extras` categories with `HIDE_ALL_... = 2` in `xmbih.ini` — only their contents (i.e. `HIDE_ALL_... = 1`).
+- You can't completely hide the `Extras` category with `HIDE_ALL_EXTRAS = 2` in `xmbih.ini` — only its items (i.e. `HIDE_ALL_EXTRAS = 1`).
   - Safely hide the `Extras` category by changing your `Custom Firmware Settings` > `VSH Region` to one of the following:
 <br>`Latin America` `Hong Kong` `Taiwan` `Russia` `China` `Debug I`
-- Hiding `System Settings` with `SYSTEM = 1` or `HIDE_ALL_SETTINGS = 1` renders ARK menu items unresponsive.
+- You can cosmetically hide the `Settings` category with `HIDE_ALL_SETTINGS = 2`, but it will still be navigable on the XMB—just invisible.
+- Hiding `System Settings` with `SYSTEM = 1` or `HIDE_ALL_SETTINGS = 1` or `2` renders ARK menu items unresponsive.
 - When certain combinations of XMB categories are hidden, static UMD preview icons are blank.
 - `Game Categories Lite` looks for `xmbih.ini` only in the root of `/SEPLUGINS`. If your `xmbih.ini` lives next to `xmbih.prx` in a subfolder and you hide categories left of `Game`, keep a copy in `/SEPLUGINS` (or move it there — `XMB Item Hider` falls back to it).

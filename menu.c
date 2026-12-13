@@ -117,8 +117,9 @@ static const MenuEntry entries[] = {
 	{ 0, T_FLAG, STR_G_MOVE_ARK_EXTRAS, "MOVE_ARK_EXTRAS" },
 	{ 0, T_FLAG, STR_G_START_AT_MS,     "START_AT_MEMORY_STICK" },
 	{ 0, T_CAT,  STR_G_HIDE_ALL,        "HIDE_ALL" },
-	/* Settings and Extras cannot be fully hidden: "2" falls back to "1". */
-	{ 0, T_CAT1, STR_TAB_SETTINGS,      "HIDE_ALL_SETTINGS" },
+	/* Extras cannot be fully hidden: "2" falls back to "1". Settings "2"
+	   blanks the column in place (main.c settings_blanked). */
+	{ 0, T_CAT,  STR_TAB_SETTINGS,      "HIDE_ALL_SETTINGS" },
 	{ 0, T_CAT1, STR_TAB_EXTRAS,        "HIDE_ALL_EXTRAS" },
 	{ 0, T_CAT,  STR_TAB_PHOTO,         "HIDE_ALL_PHOTO" },
 	{ 0, T_CAT,  STR_TAB_MUSIC,         "HIDE_ALL_MUSIC" },
