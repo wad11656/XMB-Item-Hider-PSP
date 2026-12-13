@@ -426,6 +426,12 @@ static void xlog(const char *fmt, ...)
 	}
 }
 
+/* For menu.c (DIAG builds only): one line in the same log. */
+void xmbih_menu_log(const char *what, const char *s, int a, int b)
+{
+	xlog("MENU %s [%s] a=%d b=%x", what, s ? s : "", a, (u32)b);
+}
+
 /* ---- Patch-site audit (DIAG builds only) --------------------------------
    Instruments all ~80 vshmain patch sites without editing a single call site,
    by taking over the MAKE_CALL macro for this build.

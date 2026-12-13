@@ -63,6 +63,13 @@
 extern char ini_path[128];
 extern void ClearCaches();
 
+#ifdef XMBIH_LOG
+extern void xmbih_menu_log(const char *what, const char *s, int a, int b);
+#define MLOG(what, s, a, b) xmbih_menu_log((what), (s), (a), (b))
+#else
+#define MLOG(what, s, a, b) do { } while (0)
+#endif
+
 #define DEFAULT_COMBO   (PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER | PSP_CTRL_START)
 #define DEFAULT_HOLD_MS 1000
 
@@ -216,6 +223,7 @@ static unsigned char m_orig[ENTRY_COUNT];
 static const char *m_str[STR_COUNT];
 static int m_confirm_is_circle;
 static int m_valw;                 /* widest value label, pixels */
+static int m_typew[T_CAT1 + 1];    /* widest value of each entry type */
 static volatile u32 hook_draw_count;
 
 static char prx_path[128];
@@ -263,20 +271,129 @@ static void mem_move(char *dst, const char *src, int n)
 	}
 }
 
+/* A block of user memory, freed with mem_free. Normally a partition block.
+   Epinephrine hands out the block but sceKernelGetBlockHeadAddr returns NULL
+   for it, so there each allocation is a VPL of its own instead: allocating
+   from it gives the address directly, and deleting it frees everything. */
+#define VPL_SLACK 0x100   /* pool bookkeeping */
+static int mem_use_vpl;
+
 static void *mem_alloc(SceUID *uid, u32 size)
 {
-	*uid = sceKernelAllocPartitionMemory(2, "xmbih_menu", PSP_SMEM_Low,
-		size, NULL);
-	if (*uid < 0)
+	void *p = NULL;
+
+	if (!mem_use_vpl) {
+		*uid = sceKernelAllocPartitionMemory(2, "xmbih_menu", PSP_SMEM_Low,
+			size, NULL);
+		if (*uid < 0) {
+			MLOG("alloc partition failed", 0, *uid, size);
+			return NULL;
+		}
+		p = sceKernelGetBlockHeadAddr(*uid);
+		if (p)
+			return p;
+		MLOG("block head NULL, switching to VPL", 0, *uid, size);
+		sceKernelFreePartitionMemory(*uid);
+		mem_use_vpl = 1;
+	}
+	*uid = sceKernelCreateVpl("xmbih_menu", 2, 0, size + VPL_SLACK, NULL);
+	if (*uid < 0) {
+		MLOG("create VPL failed", 0, *uid, size);
 		return NULL;
-	return sceKernelGetBlockHeadAddr(*uid);
+	}
+	if (sceKernelTryAllocateVpl(*uid, size, &p) < 0 || !p) {
+		MLOG("allocate VPL failed", 0, *uid, size);
+		sceKernelDeleteVpl(*uid);
+		*uid = -1;
+		return NULL;
+	}
+	return p;
 }
 
 static void mem_free(SceUID *uid)
 {
-	if (*uid >= 0)
-		sceKernelFreePartitionMemory(*uid);
+	if (*uid >= 0) {
+		if (mem_use_vpl)
+			sceKernelDeleteVpl(*uid);
+		else
+			sceKernelFreePartitionMemory(*uid);
+	}
 	*uid = -1;
+}
+
+/* File I/O into or out of mem_alloc blocks. Defensive: should a virtual
+   Memory Stick ever refuse a call with such a block as the buffer, it is
+   redone at the same file position through a small stack buffer (stack
+   buffers are what minIni uses at boot, so they are known to work), and every
+   later call goes that way straight away. Otherwise the direct path is kept.
+   This matters most for save_ini, which has already truncated the file. */
+#define IO_BOUNCE 512
+static int io_direct = 1;
+
+static void io_refused(const char *what, int r)
+{
+	io_direct = 0;
+	MLOG(what, "direct I/O refused, bouncing via stack", r, 0);
+	(void)what;
+	(void)r;
+}
+
+/* Up to n bytes from file position pos into dst; returns the count (0 at
+   EOF) or a negative error. */
+static int __attribute__((noinline)) io_read_at(SceUID fd, u32 pos, void *dst,
+	int n)
+{
+	char tmp[IO_BOUNCE];
+	int done = 0;
+
+	if (io_direct) {
+		int r = sceIoRead(fd, dst, n);
+
+		if (r >= 0)
+			return r;
+		io_refused("read", r);
+		sceIoLseek32(fd, pos, PSP_SEEK_SET);
+	}
+	while (done < n) {
+		int want = n - done < IO_BOUNCE ? n - done : IO_BOUNCE;
+		int r = sceIoRead(fd, tmp, want);
+
+		if (r < 0)
+			return done ? done : r;
+		if (r == 0)
+			break;
+		memcpy((char *)dst + done, tmp, r);
+		done += r;
+	}
+	return done;
+}
+
+/* All n bytes of src to fd, written from file position pos; 1 on success. */
+static int __attribute__((noinline)) io_write_at(SceUID fd, u32 pos,
+	const void *src, int n)
+{
+	char tmp[IO_BOUNCE];
+	int done = 0;
+
+	if (io_direct) {
+		int r = sceIoWrite(fd, src, n);
+
+		if (r == n)
+			return 1;
+		if (r >= 0)
+			return 0;
+		io_refused("write", r);
+		sceIoLseek32(fd, pos, PSP_SEEK_SET);
+	}
+	while (done < n) {
+		int want = n - done < IO_BOUNCE ? n - done : IO_BOUNCE;
+
+		memcpy(tmp, (const char *)src + done, want);
+		if (sceIoWrite(fd, tmp, want) != want)
+			return 0;
+		done += want;
+	}
+	return 1;
 }
 
 /* "ms0:" from "ms0:/SEPLUGINS/xmbih.prx". */
@@ -450,6 +567,30 @@ static int text_width(const char *s)
 	return text_width_n(s, -1);
 }
 
+static int utf8_count_n(const char *s, int len)
+{
+	const char *end = len < 0 ? 0 : s + len;
+	int n = 0;
+	u32 cp;
+
+	while (*s && (!end || s < end)) {
+		s = utf8_next(s, &cp);
+		n++;
+	}
+	return n;
+}
+
+/* Text up to 1px per SQUEEZE_EVERY character gaps too wide for its space
+   is drawn slightly tighter instead of being cut short (draw_text_n). */
+#define SQUEEZE_EVERY 3
+
+static int __attribute__((unused)) text_fits(const char *s, int maxw)
+{
+	int over = text_width(s) - maxw;
+
+	return over <= 0 || over * SQUEEZE_EVERY <= utf8_count_n(s, -1) - 1;
+}
+
 /* --- Reading flash0 font files ------------------------------------------ */
 
 /* Reads go through a few 4 KB windows per file, so the character map,
@@ -484,9 +625,16 @@ static int ff_byte(FFile *f, u32 off)
 			lru = i;
 	}
 	sceIoLseek32(f->fd, base, PSP_SEEK_SET);
-	n = sceIoRead(f->fd, f->win[lru], FF_WIN);
+	/* A read may return less than asked before EOF; keep going. */
+	for (n = 0; n < FF_WIN; ) {
+		int got = io_read_at(f->fd, base + n, f->win[lru] + n, FF_WIN - n);
+
+		if (got <= 0)
+			break;
+		n += got;
+	}
 	f->off[lru] = base;
-	f->len[lru] = n > 0 ? n : 0;
+	f->len[lru] = n;
 	f->used[lru] = ++f->tick;
 	return off - base < (u32)f->len[lru] ? f->win[lru][off - base] : -1;
 }
@@ -518,6 +666,13 @@ static u32 ff_u32(FFile *f, u32 off)
 
 enum { FONT_PGF, FONT_BWFON };
 
+/* jpn0 and kr0 are drawn at the regular size (648, like ltn0); the menu's
+   Latin text is ltn8 (448). CJK glyphs are scaled by 448/648 = 56/81 so every
+   language comes out at the same size. */
+#define SHRINK_NUM 56
+#define SHRINK_DEN 81
+#define SHRINK_MAX (48 * SHRINK_NUM / SHRINK_DEN + 2)	/* 48px in, at most */
+
 typedef struct {
 	FFile f;
 	int kind;
@@ -527,6 +682,7 @@ typedef struct {
 	u32 cm_off, cp_off, data_off;
 	int adv_n;
 	int comp_n;
+	int shrink;	/* glyphs are scaled by SHRINK_NUM / SHRINK_DEN */
 	s32 adv[256];
 	u16 comp[16][2];
 } Font;
@@ -546,7 +702,20 @@ static int font_open(Font *t, const char *path, int kind)
 	f->fd = sceIoOpen(path, PSP_O_RDONLY, 0);
 	if (f->fd < 0)
 		return 0;
-	f->size = sceIoLseek32(f->fd, 0, PSP_SEEK_END);
+	/* Size from the directory entry, else sceIoLseek32(SEEK_END). Failing
+	   both, read unbounded: ff_byte copes with short reads past the end. */
+	{
+		SceIoStat st;
+
+		memset(&st, 0, sizeof(st));
+		if (sceIoGetstat(path, &st) >= 0 && st.st_size > 0)
+			f->size = (u32)st.st_size;
+		else {
+			int s = sceIoLseek32(f->fd, 0, PSP_SEEK_END);
+
+			f->size = s > 0 ? (u32)s : 0x7FFFFFFF;
+		}
+	}
 	t->kind = kind;
 	if (kind == FONT_BWFON)
 		return f->size >= 36;
@@ -666,7 +835,8 @@ static int font_glyph(Font *t, u32 cp, FwGlyph *g, u32 *bitpos, int *flags)
 		g->h = 18;
 		g->left = 0;
 		g->top = 15;
-		g->adv = 16;
+		g->adv = t->shrink ? (16 * SHRINK_NUM + SHRINK_DEN / 2) / SHRINK_DEN
+			: 16;
 		*bitpos = (u32)i * 36 * 8;
 		*flags = 0;
 		return 1;
@@ -697,6 +867,8 @@ static int font_glyph(Font *t, u32 cp, FwGlyph *g, u32 *bitpos, int *flags)
 		a = ff_bits(f, pos, 32);
 		pos += 64;
 	}
+	if (t->shrink)
+		a = a * SHRINK_NUM / SHRINK_DEN;
 	a = (a + 32) >> 6;
 	g->adv = a > 64 ? 64 : a;
 	*bitpos = pos;
@@ -797,8 +969,85 @@ typedef struct {
 	u16 cps[FW_MAX_CHARS];
 	u8 have[FW_MAX_CHARS];
 	FwGlyph g[FW_MAX_CHARS];
+	unsigned char big[48 * 48 / 2];		/* a glyph before shrinking */
+	u32 acc[SHRINK_MAX * SHRINK_MAX];	/* coverage while shrinking */
 	unsigned char pix[FW_STAGE];
 } FwWork;
+
+static int floor_div(int a, int b)
+{
+	return a >= 0 ? a / b : -((-a + b - 1) / b);
+}
+
+/* Scale the glyph in w->big (g's size, 4-bit alpha) by SHRINK_NUM/DEN into
+   dst by area averaging, and rewrite g's box to match. The box is placed
+   relative to the pen position and baseline, so glyphs keep their spacing
+   and stay on the line. Returns the bytes used at dst. */
+static u32 glyph_shrink(FwWork *w, FwGlyph *g, unsigned char *dst)
+{
+	/* Positions in 1/SHRINK_DEN of a destination pixel: one source pixel
+	   is SHRINK_NUM units wide, one destination pixel SHRINK_DEN. */
+	int x0 = g->left * SHRINK_NUM, y0 = -g->top * SHRINK_NUM;
+	int dl = floor_div(x0, SHRINK_DEN), dt = floor_div(y0, SHRINK_DEN);
+	int dw = floor_div(x0 + g->w * SHRINK_NUM + SHRINK_DEN - 1, SHRINK_DEN) - dl;
+	int dh = floor_div(y0 + g->h * SHRINK_NUM + SHRINK_DEN - 1, SHRINK_DEN) - dt;
+	int x, y, k;
+
+	if (dw > SHRINK_MAX)
+		dw = SHRINK_MAX;
+	if (dh > SHRINK_MAX)
+		dh = SHRINK_MAX;
+	memset(w->acc, 0, sizeof(w->acc));
+	for (y = 0; y < g->h; y++) {
+		int uy = y0 + y * SHRINK_NUM - dt * SHRINK_DEN;
+		int ty = uy / SHRINK_DEN;
+		int oy = (ty + 1) * SHRINK_DEN - uy;
+
+		if (oy > SHRINK_NUM)
+			oy = SHRINK_NUM;
+		for (x = 0; x < g->w; x++) {
+			int ux = x0 + x * SHRINK_NUM - dl * SHRINK_DEN;
+			int tx = ux / SHRINK_DEN;
+			int ox = (tx + 1) * SHRINK_DEN - ux, a;
+
+			k = y * g->w + x;
+			a = (k & 1) ? w->big[k >> 1] >> 4 : w->big[k >> 1] & 15;
+			if (!a)
+				continue;
+			if (ox > SHRINK_NUM)
+				ox = SHRINK_NUM;
+			/* A source pixel overlaps at most 2x2 destination pixels. */
+			if (tx < dw && ty < dh)
+				w->acc[ty * SHRINK_MAX + tx] += a * ox * oy;
+			if (tx + 1 < dw && ty < dh)
+				w->acc[ty * SHRINK_MAX + tx + 1] += a * (SHRINK_NUM - ox) * oy;
+			if (tx < dw && ty + 1 < dh)
+				w->acc[(ty + 1) * SHRINK_MAX + tx] += a * ox * (SHRINK_NUM - oy);
+			if (tx + 1 < dw && ty + 1 < dh)
+				w->acc[(ty + 1) * SHRINK_MAX + tx + 1] +=
+					a * (SHRINK_NUM - ox) * (SHRINK_NUM - oy);
+		}
+	}
+	memset(dst, 0, (dw * dh + 1) / 2);
+	for (y = 0; y < dh; y++)
+		for (x = 0; x < dw; x++) {
+			u32 v = w->acc[y * SHRINK_MAX + x];
+
+			/* The GBK font is 1-bit with 1px strokes; shrunk, a stroke
+			   covers well under a pixel and would come out faint. */
+			if (w->font.kind == FONT_BWFON)
+				v *= 2;
+			v = (v + SHRINK_DEN * SHRINK_DEN / 2) / (SHRINK_DEN * SHRINK_DEN);
+
+			if (v)
+				put_alpha(dst, dw, dh, x, y, v > 15 ? 15 : v);
+		}
+	g->w = dw;
+	g->h = dh;
+	g->left = dl;
+	g->top = -dt;
+	return (dw * dh + 1) / 2;
+}
 
 static void add_cp(FwWork *w, int *n, u32 cp)
 {
@@ -846,7 +1095,6 @@ static void fw_unload(void)
 /* Decode every character the menu can show for this language. */
 static void fw_load(int lang)
 {
-	static const char *const ltn = "flash0:/font/ltn0.pgf";
 	static const char *const ltn_small = "flash0:/font/ltn8.pgf";
 	static const char *const jpn = "flash0:/font/jpn0.pgf";
 	static const char *const kr = "flash0:/font/kr0.pgf";
@@ -860,20 +1108,17 @@ static void fw_load(int lang)
 
 	fw_unload();
 
-	/* Latin and Cyrillic use the small size of the XMB's Latin font, which
-	   keeps long labels on one line. Japanese and Korean use their font for
-	   everything it has (as their XMB does), Chinese takes its ideographs
-	   from the GBK font, and these pair with the regular Latin size. */
+	/* Every language uses the small size of the XMB's Latin font, which
+	   keeps long labels on one line, for the characters it has. The rest
+	   come, shrunk to match, from the Japanese or Korean font, and Chinese
+	   takes its ideographs from the GBK font first. */
 	if (lang == 0) {
-		paths[0] = jpn;
-		paths[1] = ltn;
+		paths[1] = jpn;
 	} else if (lang == 9) {
-		paths[0] = kr;
-		paths[1] = ltn;
+		paths[1] = kr;
 	} else if (lang == 10 || lang == 11) {
-		paths[0] = gb;
-		kinds[0] = FONT_BWFON;
-		paths[1] = ltn;
+		paths[1] = gb;
+		kinds[1] = FONT_BWFON;
 		paths[2] = jpn;
 	}
 
@@ -893,6 +1138,7 @@ static void fw_load(int lang)
 	for (j = 0; j < FW_MAX_FONTS; j++) {
 		if (!paths[j] || !font_open(&w->font, paths[j], kinds[j]))
 			continue;
+		w->font.shrink = paths[j] != ltn_small;
 		for (i = 0; i < n; i++) {
 			FwGlyph *g = &w->g[i];
 			u32 pos, size;
@@ -902,12 +1148,28 @@ static void fw_load(int lang)
 			    !font_glyph(&w->font, w->cps[i], g, &pos, &fl))
 				continue;
 			size = (g->w * g->h + 1) / 2;
+			if (w->font.shrink) {
+				/* A box can grow by a pixel each way when it is shrunk
+				   onto the pixel grid; reserve the larger of the two. */
+				u32 sw = g->w * SHRINK_NUM / SHRINK_DEN + 2;
+				u32 sh = g->h * SHRINK_NUM / SHRINK_DEN + 2;
+
+				if ((sw * sh + 1) / 2 > size)
+					size = (sw * sh + 1) / 2;
+			}
 			if (pix + size > FW_STAGE)
 				continue;
 			g->cp = w->cps[i];
 			g->off = pix;
-			font_decode(&w->font, g, pos, fl, w->pix + pix, g->w, g->h,
-				0, 0, 0);
+			if (w->font.shrink) {
+				memset(w->big, 0, (g->w * g->h + 1) / 2);
+				font_decode(&w->font, g, pos, fl, w->big, g->w, g->h,
+					0, 0, 0);
+				size = glyph_shrink(w, g, w->pix + pix);
+			} else {
+				font_decode(&w->font, g, pos, fl, w->pix + pix, g->w,
+					g->h, 0, 0, 0);
+			}
 			pix += size;
 			w->have[i] = 1;
 			found++;
@@ -936,35 +1198,49 @@ static void fw_load(int lang)
 	mem_free(&work_mem);
 }
 
-/* Whole file into a fresh block of *uid; NULL if missing, empty or > max. */
+/* Whole file (at most max bytes) into a fresh block of *uid, NUL-terminated.
+   The file is read straight through until EOF, without trusting a size from
+   sceIoLseek32(SEEK_END), and through io_read_at, which works on Epinephrine
+   (see there).
+   Returns the buffer and *len >= 1; NULL with *len = 0 if the file is missing
+   or empty; NULL with *len = -1 on a read error, no memory, or a file larger
+   than max. */
 static char *read_file(const char *path, SceUID *uid, int max, int *len)
 {
 	SceUID fd;
-	int size, got;
+	int total = 0, n;
 	char *buf;
 
-	fd = sceIoOpen(path, PSP_O_RDONLY, 0);
+	*uid = -1;
+	*len = 0;
+	fd = sceIoOpen(path, PSP_O_RDONLY, 0777);
 	if (fd < 0)
 		return NULL;
-	size = sceIoLseek32(fd, 0, PSP_SEEK_END);
-	sceIoLseek32(fd, 0, PSP_SEEK_SET);
-	if (size <= 0 || size > max) {
-		sceIoClose(fd);
-		return NULL;
-	}
-	buf = mem_alloc(uid, size + 1);
+	buf = mem_alloc(uid, max + 1);
 	if (!buf) {
 		sceIoClose(fd);
+		*len = -1;
 		return NULL;
 	}
-	got = sceIoRead(fd, buf, size);
+	/* Ask for one byte past max so an oversized file is caught. */
+	while (total <= max) {
+		n = io_read_at(fd, total, buf + total, max + 1 - total);
+		if (n < 0) {
+			total = -1;
+			break;
+		}
+		if (n == 0)
+			break;
+		total += n;
+	}
 	sceIoClose(fd);
-	if (got != size) {
+	if (total <= 0 || total > max) {
 		mem_free(uid);
+		*len = total == 0 ? 0 : -1;
 		return NULL;
 	}
-	buf[size] = 0;
-	*len = size;
+	buf[total] = 0;
+	*len = total;
 	return buf;
 }
 
@@ -979,7 +1255,7 @@ static int load_lang_file(const char *path)
 	int size, n;
 	char *p;
 
-	p = read_file(path, &lang_mem, 64 * 1024, &size);
+	p = read_file(path, &lang_mem, 16 * 1024, &size);
 	if (!p)
 		return 0;
 	if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB &&
@@ -1101,6 +1377,14 @@ static void load_language(void)
 #define BOX_H 264
 #define TEXT_L (BOX_X + 10)
 #define TEXT_R (BOX_X + BOX_W - 12)
+/* Space between the widest value's ▶ and TEXT_R (the scrollbar is beyond). */
+#define LABEL_GAP 11   /* label end to the ◀ of its row's widest value */
+/* The selection highlight spans SEL_L..SEL_R-1; labels start TEXT_L - SEL_L
+   inside it, and the widest value's ▶ ends the same distance from SEL_R. */
+#define SEL_L      (BOX_X + 4)
+#define SEL_R      (BOX_X + BOX_W - 12)
+#define ARROW_INK_R 6  /* ▶'s rightmost lit column, from its x */
+#define ARROW_R_X  (SEL_R - 1 - (TEXT_L - SEL_L) - ARROW_INK_R)
 
 /* Vertical layout, in ROW_H text rows. */
 #define Y_TITLE  (BOX_Y + 3)
@@ -1285,13 +1569,20 @@ static int draw_text_n(const Surf *s, int x, int y, const char *t, int len,
 {
 	const char *end = len < 0 ? 0 : t + len;
 	u32 c = native_color(s, rgb);
-	int limit = 0, ell = -1;
+	int limit = 0, ell = -1, over = 0, gaps = 0, i = 0;
 	u32 cp;
 
-	if (maxw > 0 && text_width_n(t, len) > maxw) {
-		ell = glyph_index(0x2026);
-		limit = x + maxw - glyph_width(ell);
-	}
+	if (maxw > 0 && (over = text_width_n(t, len) - maxw) > 0) {
+		/* A little too long: take 1px out of up to every third gap
+		   between characters. Only text longer than that gets "…". */
+		gaps = utf8_count_n(t, len) - 1;
+		if (over * SQUEEZE_EVERY > gaps) {
+			over = 0;
+			ell = glyph_index(0x2026);
+			limit = x + maxw - glyph_width(ell);
+		}
+	} else
+		over = 0;
 	while (*t && (!end || t < end)) {
 		int g, w;
 
@@ -1304,6 +1595,10 @@ static int draw_text_n(const Surf *s, int x, int y, const char *t, int len,
 			break;
 		draw_glyph(s, x, y, g, rgb, c);
 		x += w;
+		/* Spread the over pixels evenly over the gaps. */
+		if (over && i < gaps && (i + 1) * over / gaps != i * over / gaps)
+			x--;
+		i++;
 	}
 	if (ell >= 0) {
 		draw_glyph(s, x, y, ell, rgb, c);
@@ -1406,6 +1701,8 @@ static int draw_button(const Surf *s, int x, int y, const char *g, u32 rgb)
 	rows = icon_bits[g[0] - 1];
 	c = native_color(s, rgb);
 	y += icon_top();
+	if (g[0] == 0x01)
+		y--;   /* the circle sits 1px above the cross */
 	for (r = 0; r < 12; r++) {
 		int py = y + r;
 
@@ -1550,7 +1847,7 @@ static void draw_menu(u32 top, int bw, int fmt)
 {
 	Surf surf, *s = &surf;
 	int tab = m_tab, sel = m_sel, scroll = m_scroll, mode = m_mode;
-	int first, count, i, valx, labw;
+	int first, count, i, valx, valw, labw;
 	char num[24];
 
 	if (!top || bw < SCR_W || bw > 1024 || fmt < 0 || fmt > 3)
@@ -1600,33 +1897,38 @@ static void draw_menu(u32 top, int bw, int fmt)
 	}
 	fill_rect(s, BOX_X + 4, Y_SEP1, BOX_W - 8, 1, COL_BORDER);
 
-	/* Options: label on the left, value centered in a column on the right
-	   that is as wide as this language's longest value, plus room for the
-	   ◀ ▶ that frame the selected value. */
-	valx = TEXT_R - 8 - m_valw - 2 * 14;
-	labw = valx - TEXT_L - 8;
+	/* Options: label on the left, value centered in a column on the right,
+	   framed by ◀ ▶ when selected. The column is as wide as this language's
+	   longest value -- the same on every tab -- and sits so that value's ▶
+	   ends as far from the highlight's right edge as the labels start from
+	   its left edge. A label may run on up to the ◀ of the widest value its
+	   own row can show, so rows with short values (Show / Hide) keep long
+	   names whole. */
+	valw = m_valw;
+	valx = ARROW_R_X - 6 - valw;	/* the widest value's ▶ at ARROW_R_X */
 	for (i = 0; i < VISIBLE_ROWS; i++) {
-		int idx = scroll + i, e, v, y = Y_LIST + i * ROW_H;
-		int cx = valx + 14 + m_valw / 2, vw;
+		int idx = scroll + i, e, v, y = Y_LIST + i * ROW_H, vw, vx;
 		const char *val;
 
 		if (idx >= count)
 			break;
 		e = first + idx;
+		labw = valx + (valw - m_typew[entries[e].type]) / 2 - 14 -
+			LABEL_GAP - TEXT_L;
 		v = m_cur[e];
 		val = m_str[value_string(entries[e].type, v)];
 		vw = text_width(val);
-		if (vw > m_valw)
-			vw = m_valw;
+		if (vw > valw)
+			vw = valw;
+		vx = valx + (valw - vw) / 2;
 		if (idx == sel) {
-			fill_rect(s, BOX_X + 4, y, BOX_W - 8 - 8, ROW_H, COL_SEL_BG);
-			draw_text(s, cx - vw / 2 - 14, y, "\xE2\x97\x80", COL_TAB, 0);
-			draw_text(s, cx + vw / 2 + 6, y, "\xE2\x96\xB6", COL_TAB, 0);
+			fill_rect(s, SEL_L, y, SEL_R - SEL_L, ROW_H, COL_SEL_BG);
+			draw_text(s, vx - 14, y, "\xE2\x97\x80", COL_TAB, 0);
+			draw_text(s, vx + vw + 6, y, "\xE2\x96\xB6", COL_TAB, 0);
 		}
 		draw_text(s, TEXT_L, y, m_str[entries[e].label],
 			idx == sel ? COL_TITLE : COL_TEXT, labw);
-		draw_text_centered(s, cx, y, val, value_color(entries[e].type, v),
-			m_valw);
+		draw_text(s, vx, y, val, value_color(entries[e].type, v), valw);
 	}
 
 	/* Scrollbar */
@@ -2104,41 +2406,7 @@ static int find_entry(int sec, const char *key, int len)
    with *len = 0, a read error NULL with *len = -1. */
 static char *read_ini(SceUID *uid, int *len)
 {
-	SceUID fd;
-	int size, n;
-	char *buf;
-
-	*uid = -1;
-	*len = 0;
-	fd = sceIoOpen(ini_path, PSP_O_RDONLY, 0);
-	if (fd < 0)
-		return NULL;
-	size = sceIoLseek32(fd, 0, PSP_SEEK_END);
-	sceIoLseek32(fd, 0, PSP_SEEK_SET);
-	if (size < 0 || size > 64 * 1024) {
-		sceIoClose(fd);
-		*len = -1;
-		return NULL;
-	}
-	if (size == 0) {
-		sceIoClose(fd);
-		return NULL;
-	}
-	buf = mem_alloc(uid, size);
-	if (!buf) {
-		sceIoClose(fd);
-		*len = -1;
-		return NULL;
-	}
-	n = sceIoRead(fd, buf, size);
-	sceIoClose(fd);
-	if (n < 0) {
-		mem_free(uid);
-		*len = -1;
-		return NULL;
-	}
-	*len = n;
-	return buf;
+	return read_file(ini_path, uid, 64 * 1024, len);
 }
 
 static int hex_digit(int c)
@@ -2162,7 +2430,34 @@ static void load_values(void)
 	SceUID uid;
 	unsigned char got[ENTRY_COUNT], seen[SEC_COUNT];
 	int n, i = 0, cur_sec = -1, e;
-	char *in = read_ini(&uid, &n);
+	char *in;
+
+#ifdef XMBIH_LOG
+	{
+		/* Raw open/read/seek results, independent of read_file. */
+		SceUID fd = sceIoOpen(ini_path, PSP_O_RDONLY, 0777);
+		char head[49];
+		int r = -1, s = -1, q;
+
+		if (fd >= 0) {
+			s = sceIoLseek32(fd, 0, PSP_SEEK_END);
+			sceIoLseek32(fd, 0, PSP_SEEK_SET);
+			r = sceIoRead(fd, head, 48);
+			sceIoClose(fd);
+		}
+		MLOG("open", ini_path, (int)fd, s);
+		if (r > 0) {
+			head[r] = 0;
+			for (q = 0; q < r; q++)
+				if ((unsigned char)head[q] < 0x20 || (unsigned char)head[q] > 0x7E)
+					head[q] = '|';
+			MLOG("head", head, r, (unsigned char)head[0]);
+		} else
+			MLOG("head read failed", 0, r, 0);
+	}
+#endif
+	in = read_ini(&uid, &n);
+	MLOG("read_ini", 0, n, uid);
 
 	memset(m_cur, 0, sizeof(m_cur));
 	memset(got, 0, sizeof(got));
@@ -2190,6 +2485,16 @@ static void load_values(void)
 			while (ne < ce && in[ne] != ']')
 				ne++;
 			sec = section_index(in + ns, ne - ns);
+#ifdef XMBIH_LOG
+			{
+				char nm[40];
+				int k = ne - ns < 39 ? ne - ns : 39;
+
+				memcpy(nm, in + ns, k);
+				nm[k] = 0;
+				MLOG("section", nm, sec, ls);
+			}
+#endif
 			if (sec >= 0 && seen[sec])
 				sec = -1;   /* minIni only reads the first one */
 			if (sec >= 0)
@@ -2234,6 +2539,20 @@ static void load_values(void)
 			m_cur[e] = max;
 	}
 	memcpy(m_orig, m_cur, sizeof(m_orig));
+#ifdef XMBIH_LOG
+	{
+		int found = 0, nonzero = 0;
+
+		for (e = 0; e < ENTRY_COUNT; e++) {
+			found += got[e];
+			if (m_cur[e]) {
+				nonzero++;
+				MLOG("value", entries[e].key, m_cur[e], e);
+			}
+		}
+		MLOG("keys found / nonzero", 0, found, nonzero);
+	}
+#endif
 }
 
 typedef struct {
@@ -2442,7 +2761,7 @@ static int save_ini(void)
 	fd = sceIoOpen(ini_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
 	if (fd < 0)
 		goto out;
-	ok = sceIoWrite(fd, o.buf, o.len) == o.len;
+	ok = io_write_at(fd, 0, o.buf, o.len);
 	sceIoClose(fd);
 	device_of(ini_path, dev, sizeof(dev));
 	sceIoSync(dev, 0);
@@ -2494,6 +2813,19 @@ static void measure_values(void)
 	/* Keep room for the option names whatever a translation does. */
 	if (m_valw > 176)
 		m_valw = 176;
+
+	for (i = 0; i <= T_CAT1; i++) {
+		int v;
+
+		m_typew[i] = 0;
+		for (v = 0; v < value_count(i); v++) {
+			w = text_width(m_str[value_string(i, v)]);
+			if (w > m_typew[i])
+				m_typew[i] = w;
+		}
+		if (m_typew[i] > m_valw)
+			m_typew[i] = m_valw;
+	}
 }
 
 static void run_menu(void)
