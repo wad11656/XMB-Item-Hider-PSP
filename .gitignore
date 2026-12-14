@@ -5,6 +5,7 @@ Flash0 decrypted/
 flahes-pspGo/
 *.o
 *.elf
+exports.c
 *.prx
 ark_xmbctrl.dec
 vshmain_text.bin

@@ -48,6 +48,11 @@ static volatile int boot_user_nav = 0;
 /* Count of top categories hidden with "2" (tentative decl; defined once below).
    Declared early so AddVshItemFilter can consult it for the Adrenaline shift. */
 static int top_category_hidden_count;
+/* Exported (exports.exp, library XmbItemHider): the column Game is displayed
+   in this boot, for Game Categories Lite to read from memory instead of
+   finding and parsing xmbih.ini itself. -1 until module_start has parsed the
+   ini; CL falls back to the ini then. */
+int xmbih_game_column = -1;
 /* Set at patch time when EPI-XmbControl (Adrenaline's XMB patcher) is present.
    On Adrenaline every AddVshItem is routed through the prologue chokepoint
    (AddVshItemFilter), bypassing the callsite wrappers that normally shift an
@@ -6257,6 +6262,8 @@ int module_start(SceSize args, void *argp)
 
 	top_category_hidden_count = get_top_category_hidden_count();
 	top_category_runtime_obj = 0;
+	/* USE_PLUGIN=0 patches nothing, so Game stays at its native column. */
+	xmbih_game_column = set[55] ? adjust_topitem_for_hidden_categories(5) : 5;
 
 	/* The decisive line: what XMBIH actually parsed, and the Game column index
 	   it derived. Categories Lite computes the same number independently from

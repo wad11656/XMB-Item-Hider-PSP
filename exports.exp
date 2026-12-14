@@ -1,0 +1,15 @@
+PSP_BEGIN_EXPORTS
+
+# The SDK's default exports (prxexports.o), unchanged.
+PSP_EXPORT_START(syslib, 0, 0x8000)
+PSP_EXPORT_FUNC_HASH(module_start)
+PSP_EXPORT_VAR_HASH(module_info)
+PSP_EXPORT_END
+
+# Read by Game Categories Lite (vshitem.c) to learn which column Game ended up
+# in, instead of re-deriving it from xmbih.ini. NID 0xAF183783.
+PSP_EXPORT_START(XmbItemHider, 0, 0x0001)
+PSP_EXPORT_VAR_HASH(xmbih_game_column)
+PSP_EXPORT_END
+
+PSP_END_EXPORTS

@@ -1,5 +1,7 @@
 TARGET = xmbih
-OBJS = main.o minIni.o menu.o
+# exports.o is generated from exports.exp (build_prx.mak's %.c: %.exp rule).
+# build_prx.mak has no PRX_EXPORTS support, so it must be listed here.
+OBJS = main.o minIni.o menu.o exports.o
 
 MININI_DEFINES = -DNDEBUG -DINI_READONLY -DINI_FILETYPE=SceUID -DPORTABLE_STRNICMP -DINI_NOFLOAT
 
