@@ -62,4 +62,3 @@ On ARK CFW, the `Extras` category holds three injected items: `Custom Firmware S
 - You can cosmetically hide the `Settings` category with `HIDE_ALL_SETTINGS = 2`, but it will still be navigable on the XMB—just invisible.
 - Hiding `System Settings` with `SYSTEM = 1` or `HIDE_ALL_SETTINGS = 1` or `2` renders ARK menu items unresponsive.
 - When certain combinations of XMB categories are hidden, static UMD preview icons are blank.
-- `Game Categories Lite` looks for `xmbih.ini` only in the root of `/SEPLUGINS`. If your `xmbih.ini` lives next to `xmbih.prx` in a subfolder and you hide categories left of `Game`, keep a copy in `/SEPLUGINS` (or move it there — `XMB Item Hider` falls back to it).
