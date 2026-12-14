@@ -3043,6 +3043,9 @@ int menu_thread(SceSize args, void *argp)
 		u32 b, now;
 
 		sceKernelDelayThread(20000);
+		/* Before the menu's own startup gate: boot presses must be seen from
+		   the first frame (see main.c xmbih_boot_dpad_watch). */
+		xmbih_boot_dpad_watch();
 		/* Wait until vsh_module is up and has had a few seconds to settle
 		   (CFW hooks on the same stubs are in place by then, and get chained
 		   through the trampolines). */

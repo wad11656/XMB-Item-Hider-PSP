@@ -32,5 +32,8 @@ void menu_shutdown(void);
 /* Implemented in main.c. */
 int xmbih_menu_allowed(void);
 int xmbih_shutting_down(void);
+/* Latches START_AT/boot-focus cancellation on any d-pad press during boot;
+   polled by menu_thread from the start. */
+void xmbih_boot_dpad_watch(void);
 
 #endif

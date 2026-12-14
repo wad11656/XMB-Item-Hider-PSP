@@ -1245,17 +1245,10 @@ static volatile int user_left_game_during_redirect = 0;
    controller, latch on the PRESS itself, and keep the latch permanent for this
    focus session. Waiting to see cursor movement was wrong: a pending snap could
    win the race before the next movement sample and yank the cursor back. */
-static int cancel_pending_snaps_on_dpad(const char *where)
+#define DPAD_MASK (PSP_CTRL_UP | PSP_CTRL_DOWN | PSP_CTRL_LEFT | PSP_CTRL_RIGHT)
+
+static void latch_dpad_cancel(const char *where, u32 buttons)
 {
-	SceCtrlData pad;
-
-	if (snap_cancelled_by_dpad)
-		return 1;
-	if (sceCtrlPeekBufferPositive(&pad, 1) <= 0 ||
-	    !(pad.Buttons & (PSP_CTRL_UP | PSP_CTRL_DOWN |
-		PSP_CTRL_LEFT | PSP_CTRL_RIGHT)))
-		return 0;
-
 	snap_cancelled_by_dpad = 1;
 	start_at_boot_cancelled = 1;
 	boot_user_nav = 1;
@@ -1264,7 +1257,20 @@ static int cancel_pending_snaps_on_dpad(const char *where)
 	ms_park_redirect_until = 0;
 	disarm_pro_sync_umd_start_at("dpad");
 	xlog("FOCUS dpad CANCEL all pending snaps at %s buttons=%x", where,
-		pad.Buttons);
+		buttons);
+}
+
+static int cancel_pending_snaps_on_dpad(const char *where)
+{
+	SceCtrlData pad;
+
+	if (snap_cancelled_by_dpad)
+		return 1;
+	if (sceCtrlPeekBufferPositive(&pad, 1) <= 0 ||
+	    !(pad.Buttons & DPAD_MASK))
+		return 0;
+
+	latch_dpad_cancel(where, pad.Buttons);
 	return 1;
 }
 
@@ -1287,6 +1293,60 @@ static int wake_park_thread(SceSize args, void *argp);
    (stock boots into Game; this just restores that). */
 static volatile int boot_focus_thread_started = 0;
 static volatile int boot_focus_thread_running = 0;
+
+/* Boot d-pad watch. cancel_pending_snaps_on_dpad only sees a direction that is
+   HELD at the moment some snap worker happens to sample the pad, and no worker
+   samples anything until it starts. With a UMD inserted (and Categories Lite)
+   the boot worker isn't started until the disc's media build settles, which
+   can be many seconds in: the user can walk to Settings and open a submenu in
+   that time, every press unseen, and the late snap then yanks the XMB to
+   Game>Memory Stick behind the open submenu -- leaving it drawn, dead, over a
+   live XMB (hardware, 2026-12-13).
+
+   The menu thread polls this every ~20ms from module_start, so a press latches
+   the cancel the moment it happens, worker or no worker. It watches only boot:
+   the window closes once the boot focus worker has run and finished, or after
+   BOOT_DPAD_WATCH_US, so post-boot features (disc/MS re-insert parking) keep
+   their own press handling.
+
+   The window also keeps the boot UMD select suppressed after a cancel (see
+   boot_umd_select_suppressed_by_cancel): a cancel disarms the boot owner, and
+   that used to re-enable the native UMD select mid-boot -- the crash the
+   suppression exists for. */
+#define BOOT_DPAD_WATCH_US 60000000
+static volatile int boot_dpad_watch = 0;
+static u32 boot_dpad_watch_from;
+
+void xmbih_boot_dpad_watch(void)
+{
+	SceCtrlData pad;
+
+	if (!boot_dpad_watch)
+		return;
+	if ((boot_focus_thread_started && !boot_focus_thread_running) ||
+	    sceKernelGetSystemTimeLow() - boot_dpad_watch_from > BOOT_DPAD_WATCH_US) {
+		boot_dpad_watch = 0;
+		return;
+	}
+	if (snap_cancelled_by_dpad)
+		return;
+	if (sceCtrlPeekBufferPositive(&pad, 1) > 0 && (pad.Buttons & DPAD_MASK))
+		latch_dpad_cancel("boot-dpad-watch", pad.Buttons);
+}
+
+/* Non-ARK START_AT suppresses the native boot UMD select while the boot owner
+   is pending (UmdGameSelectShiftPatched: LME/PRO crash in it while the rows
+   settle). A d-pad cancel clears cl_focus_only_pending, which used to let the
+   very next select through mid-boot -- rarely hit while only a press HELD at
+   that instant counted, every time once the boot watch latched any press
+   (hardware, 2026-12-13: crash as the UMD loaded). The user pressing doesn't
+   make that select any safer, and it is a cursor snap too, so keep it
+   suppressed for the rest of the boot window. */
+static int boot_umd_select_suppressed_by_cancel(void)
+{
+	return cl_focus_only_start_at && snap_cancelled_by_dpad &&
+		boot_dpad_watch;
+}
 static int boot_focus_thread(SceSize args, void *argp);
 
 static int path_is_dir(const char *path);
@@ -3345,12 +3405,14 @@ static void start_boot_focus_thread_now(const char *source)
 	if (cancel_pending_snaps_on_dpad("boot-worker-start"))
 		return;
 
+	/* running before started: the boot d-pad watch reads "started && !running"
+	   as "worker finished" and closes its window on it. */
+	boot_focus_thread_running = 1;
 	boot_focus_thread_started = 1;
 	tid = xmbih_create_thread("xmbih_boot_focus",
 		boot_focus_thread, 0x18, 0x1000);
 	xlog("FOCUS boot worker create source=%s -> %x", source, (u32)tid);
 	if (tid >= 0) {
-		boot_focus_thread_running = 1;
 		sceKernelStartThread(tid, 0, NULL);
 	} else {
 		boot_focus_thread_started = 0;
@@ -4790,6 +4852,12 @@ static int UmdVideoSelectShiftPatched(void *ctx, int topitem)
 			xlog("FOCUS boot worker waiting for CL MS row after video select");
 		return 0;
 	}
+	if (boot_umd_select_suppressed_by_cancel()) {
+		xlog("UMD video select suppressed: boot cancelled by dpad ctx=%x native=%d",
+			(u32)ctx, topitem);
+		note_boot_umd_activity();
+		return 0;
+	}
 	xlog("UMD video select enter ctx=%x native=%d adj=%d fn=%x",
 		(u32)ctx, topitem, adj, (u32)TopcatSelectShiftedFunc);
 	ret = TopcatSelectShiftedFunc(ctx, adj, topitem);
@@ -4819,6 +4887,12 @@ static int UmdGameSelectShiftPatched(void *ctx, int topitem)
 			start_boot_focus_thread_now("cl-game-select+ms");
 		else
 			xlog("FOCUS boot worker waiting for CL MS row after game select");
+		return 0;
+	}
+	if (boot_umd_select_suppressed_by_cancel()) {
+		xlog("UMD game select suppressed: boot cancelled by dpad ctx=%x native=%d",
+			(u32)ctx, topitem);
+		note_boot_umd_activity();
 		return 0;
 	}
 	if (should_suppress_umd_select_route(topitem)) {
@@ -6264,6 +6338,13 @@ int module_start(SceSize args, void *argp)
 	top_category_runtime_obj = 0;
 	/* USE_PLUGIN=0 patches nothing, so Game stays at its native column. */
 	xmbih_game_column = set[55] ? adjust_topitem_for_hidden_categories(5) : 5;
+
+	/* Open the boot d-pad watch only when a boot snap can happen at all (the
+	   same conditions start_boot_focus_thread_now starts its worker under). */
+	boot_dpad_watch_from = sceKernelGetSystemTimeLow();
+	boot_dpad_watch = set[55] && XMBIH_BOOT_ASYNC_ALLOWED &&
+		!recovery_return_guard &&
+		(start_at_ms_flag || count_hidden_top_categories_before(5) > 0);
 
 	/* The decisive line: what XMBIH actually parsed, and the Game column index
 	   it derived. Categories Lite computes the same number independently from
