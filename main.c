@@ -379,7 +379,7 @@ static void xlog(const char *fmt, ...)
 	if (!xlog_path[0])
 		return;
 	va_start(ap, fmt);
-	while (*fmt && n < (int)sizeof(buf) - 12) {
+	while (*fmt && n < (int)sizeof(buf) - 28) {
 		if (*fmt != '%') {
 			buf[n++] = *fmt++;
 			continue;
@@ -389,7 +389,7 @@ static void xlog(const char *fmt, ...)
 			const char *s = va_arg(ap, const char *);
 			if (!s)
 				s = "(null)";
-			while (*s && n < (int)sizeof(buf) - 12)
+			while (*s && n < (int)sizeof(buf) - 28)
 				buf[n++] = *s++;
 		} else if (*fmt == 'd') {
 			n += xlog_num(buf + n, (u32)va_arg(ap, int), 10, 1);
@@ -402,6 +402,10 @@ static void xlog(const char *fmt, ...)
 			fmt++;
 	}
 	va_end(ap);
+	/* Milliseconds since power-on, to date each line against the others. */
+	buf[n++] = ' ';
+	buf[n++] = '@';
+	n += xlog_num(buf + n, sceKernelGetSystemTimeLow() / 1000, 10, 0);
 	buf[n++] = '\n';
 
 	fd = sceIoOpen(xlog_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0777);
@@ -1310,7 +1314,7 @@ static volatile int boot_focus_thread_running = 0;
    their own press handling.
 
    The window also keeps the boot UMD select suppressed after a cancel (see
-   boot_umd_select_suppressed_by_cancel): a cancel disarms the boot owner, and
+   boot_umd_select_suppressed): a cancel disarms the boot owner, and
    that used to re-enable the native UMD select mid-boot -- the crash the
    suppression exists for. */
 #define BOOT_DPAD_WATCH_US 60000000
@@ -1334,18 +1338,37 @@ void xmbih_boot_dpad_watch(void)
 		latch_dpad_cancel("boot-dpad-watch", pad.Buttons);
 }
 
-/* Non-ARK START_AT suppresses the native boot UMD select while the boot owner
-   is pending (UmdGameSelectShiftPatched: LME/PRO crash in it while the rows
-   settle). A d-pad cancel clears cl_focus_only_pending, which used to let the
-   very next select through mid-boot -- rarely hit while only a press HELD at
-   that instant counted, every time once the boot watch latched any press
-   (hardware, 2026-12-13: crash as the UMD loaded). The user pressing doesn't
-   make that select any safer, and it is a cursor snap too, so keep it
-   suppressed for the rest of the boot window. */
-static int boot_umd_select_suppressed_by_cancel(void)
+/* Set while refresh_current_game_top_after_replay makes its own deliberate
+   select call, which boot_umd_select_suppressed must let through. */
+static volatile int refresh_select_running = 0;
+
+/* Boot-time suppression of the native UMD select, on top of the CL boot
+   owner's own (UmdGameSelectShiftPatched). The select returning 1 while the
+   boot rows are still settling and then spinning through the position
+   callsites is the crash; START_AT never wants the disc focused at boot
+   anyway. Returns why it is suppressed, or 0 to let it through.
+
+   1. Non-ARK, after a d-pad cancel: the cancel clears cl_focus_only_pending,
+      which used to let the very next select through mid-boot -- every time
+      once the boot watch latched any press. Kept suppressed for the rest of
+      the boot window.
+   2. ARK, while START_AT's boot workers run (boot_settling: the re-add worker;
+      boot_focus_thread_running: the focus worker). A disc present at boot is
+      withheld by boot-hide and comes back through the refresh select, which
+      returns 0. A disc that registers just AFTER boot-hide lifts doesn't: it
+      lands in Game while the withheld rows are being re-added around Memory
+      Stick, its native select returns 1, and the XMB crashes (ARK-4, no
+      Categories Lite, hardware 2026-12-18: the one crashing boot out of five
+      was the one whose select returned 1). A disc inserted after the workers
+      finish selects natively, as before. */
+static const char *boot_umd_select_suppressed(void)
 {
-	return cl_focus_only_start_at && snap_cancelled_by_dpad &&
-		boot_dpad_watch;
+	if (cl_focus_only_start_at && snap_cancelled_by_dpad && boot_dpad_watch)
+		return "boot cancelled by dpad";
+	if (g_ark_cfw && start_at_ms_flag && !refresh_select_running &&
+	    (boot_settling || boot_focus_thread_running))
+		return "START_AT boot rows still settling";
+	return 0;
 }
 static int boot_focus_thread(SceSize args, void *argp);
 
@@ -2049,7 +2072,9 @@ static void refresh_current_game_top_after_replay(void)
 	}
 
 	xlog_focus_state("refresh-select-call", 0);
+	refresh_select_running = 1;
 	UmdGameSelectShiftPatched((void *)scene_ctx, 5);
+	refresh_select_running = 0;
 }
 
 /* The paf scroll/settle functions take their speed as a float in $f12, out of
@@ -4840,6 +4865,7 @@ static int UmdVideoSelectShiftPatched(void *ctx, int topitem)
 {
 	int adj = adjust_topitem_for_hidden_categories(topitem);
 	int ret;
+	const char *why;
 	if (cl_focus_only_start_at && cl_focus_only_pending &&
 	    !cancel_pending_snaps_on_dpad("cl-video-select")) {
 		xlog("UMD video select suppressed for CL START_AT ctx=%x native=%d",
@@ -4852,8 +4878,9 @@ static int UmdVideoSelectShiftPatched(void *ctx, int topitem)
 			xlog("FOCUS boot worker waiting for CL MS row after video select");
 		return 0;
 	}
-	if (boot_umd_select_suppressed_by_cancel()) {
-		xlog("UMD video select suppressed: boot cancelled by dpad ctx=%x native=%d",
+	why = boot_umd_select_suppressed();
+	if (why) {
+		xlog("UMD video select suppressed: %s ctx=%x native=%d", why,
 			(u32)ctx, topitem);
 		note_boot_umd_activity();
 		return 0;
@@ -4870,6 +4897,8 @@ static int UmdVideoSelectShiftPatched(void *ctx, int topitem)
 
 static int UmdGameSelectShiftPatched(void *ctx, int topitem)
 {
+	const char *why;
+
 	/* Both LME and PRO can return 1 from the native Game-UMD select and then
 	   spin through the position callsites below while CL's synthetic rows are
 	   still settling. The return is timing-dependent (PRO has produced both 0
@@ -4889,8 +4918,9 @@ static int UmdGameSelectShiftPatched(void *ctx, int topitem)
 			xlog("FOCUS boot worker waiting for CL MS row after game select");
 		return 0;
 	}
-	if (boot_umd_select_suppressed_by_cancel()) {
-		xlog("UMD game select suppressed: boot cancelled by dpad ctx=%x native=%d",
+	why = boot_umd_select_suppressed();
+	if (why) {
+		xlog("UMD game select suppressed: %s ctx=%x native=%d", why,
 			(u32)ctx, topitem);
 		note_boot_umd_activity();
 		return 0;
